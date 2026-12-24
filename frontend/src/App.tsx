@@ -179,7 +179,27 @@ export const App: React.FC = () => {
         setBatchRefreshSignal((n) => n + 1);
         void refreshWorkspaceData(activeWorkspaceId);
       },
-      onWorkerStatus: () => {
+      onWorkerStatus: (payload) => {
+        const evt = payload as { status?: string; provider?: string } | undefined;
+        if (evt?.status === 'waking') {
+          setWorker((prev) => ({
+            worker_id: prev?.worker_id || `${evt.provider || 'serverless'}-pending`,
+            gpu_model: prev?.gpu_model || 'L4',
+            status: 'waking',
+            busy: false,
+            active_job_id: null,
+            vram_used_mb: prev?.vram_used_mb || 0,
+            vram_total_mb: prev?.vram_total_mb || 0,
+            uptime_sec: 0,
+            idle_sec: 0,
+            idle_shutdown_minutes: prev?.idle_shutdown_minutes || 1,
+            auto_shutdown_remaining_sec: 0,
+            estimated_cu_session: prev?.estimated_cu_session || 0,
+            shutdown_requested: false,
+            last_seen_at: new Date().toISOString(),
+          }));
+          return;
+        }
         api.stats
           .me()
           .then((s) => {

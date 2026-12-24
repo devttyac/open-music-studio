@@ -141,11 +141,14 @@ export const AppShell: React.FC<AppShellProps> = ({
       ? 'gpu-pill is-online'
       : workerStatus === 'busy'
         ? 'gpu-pill is-busy'
-        : workerStatus === 'draining'
+        : workerStatus === 'draining' || workerStatus === 'waking'
           ? 'gpu-pill is-draining'
           : 'gpu-pill';
 
   const gpuPillLabel = (() => {
+    if (workerStatus === 'waking') {
+      return 'Waking GPU…';
+    }
     if (!worker || workerStatus === 'offline') {
       return 'GPU Offline';
     }
@@ -330,7 +333,7 @@ export const AppShell: React.FC<AppShellProps> = ({
               <button
                 type="button"
                 className="btn btn-sm btn-tint-accent"
-                disabled={workerStatus === 'offline' || workerStatus === 'draining'}
+                disabled={workerStatus === 'offline' || workerStatus === 'draining' || workerStatus === 'waking'}
                 onClick={() => setShutdownDialogOpen(true)}
               >
                 <Power size={13} />
