@@ -23,6 +23,9 @@ gpu = [
     "demucs==4.0.1",
 ]
 
+[tool.setuptools]
+py-modules = ["oms_worker", "modal_worker"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
