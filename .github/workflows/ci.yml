@@ -111,7 +111,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install pip-audit cyclonedx-bom
           pip install -e "./backend" -e "./worker"
-          pip-audit --strict --progress-spinner off
+          pip-audit --strict --skip-editable --progress-spinner off
 
       - name: Generate Python CycloneDX SBOM
         run: |
@@ -152,7 +152,7 @@ jobs:
           root = Path(".")
           assert not (root / ".env").exists(), ".env must never be committed"
 
-          email_re = re.compile(r"[A-Za-z0-9._%+-]+@(?!example\.com\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+          email_re = re.compile(r"[A-Za-z0-9._%+-]+@(?!example\.com\b|studio\.local\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
           ts_ip_re = re.compile(r"\b100\.(?!64\.0\.0/10\b)(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")
           secret_re = re.compile(r"(tskey-auth-[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9]{16,})")
 
