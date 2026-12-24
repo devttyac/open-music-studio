@@ -5,7 +5,7 @@ export type ComposerMode = 'simple' | 'custom';
 export type JobType = 'text2music' | 'cover' | 'repaint' | 'extend' | 'stem_split';
 export type JobStatus = 'queued' | 'claimed' | 'running' | 'completed' | 'failed' | 'cancelled' | 'dismissed';
 export type StemName = 'vocals' | 'drums' | 'bass' | 'other';
-export type WorkerStatus = 'online' | 'busy' | 'draining' | 'offline';
+export type WorkerStatus = 'online' | 'busy' | 'draining' | 'waking' | 'offline';
 export type NavView =
   | 'create'
   | 'studio'

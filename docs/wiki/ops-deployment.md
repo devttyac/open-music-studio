@@ -162,6 +162,53 @@ You can run the exact same stateless worker on your own Linux or Windows/WSL2 ma
 
 ---
 
+## 5c. Serverless 0-Idle GPU Worker (Modal / Custom Webhook)
+
+Instead of manually starting a Google Colab notebook before each session, Open Music Studio can automatically wake a serverless GPU worker when a job or batch is enqueued and scale back to **0 GPUs (\$0/hr)** once idle. The backend uses a provider-agnostic HTTPS webhook interface (`backend/oms/serverless.py`), with **Modal** shipped as the first built-in adapter (`worker/modal_worker.py`). Existing Colab and local GPU workers continue to work unchanged.
+
+### Modal Setup (One-Time)
+1. Install and authenticate the Modal CLI on your workstation:
+   ```bash
+   pip install modal
+   modal setup
+   ```
+2. Create two **separate least-privilege Modal secrets** (never share `OMS_WORKER_TOKEN` with the public wake endpoint). Prefer the **Modal Dashboard Secrets UI** or `--from-dotenv` from `chmod 600` temporary files (delete them immediately afterward) so secrets never land in shell history:
+   ```bash
+   # Public wake endpoint secret (SERVERLESS_WAKE_TOKEN >=32 random chars ONLY):
+   modal secret create oms-wake-secrets --from-dotenv /path/to/modal-wake.env
+   rm -f /path/to/modal-wake.env
+   ```
+3. Bootstrap model weights once into the persistent `oms-model-cache` Volume and generate the SHA-256 manifest into the separate `oms-model-manifest` Volume (manual trust-on-first-use step; refuses to overwrite an existing manifest unless `--force` is passed):
+   ```bash
+   modal run worker/modal_worker.py::bootstrap_weights
+   ```
+   Copy the printed `manifest_sha256` digest from step 3, then create the GPU worker secret containing `OMS_WORKER_URL`, `OMS_WORKER_TOKEN`, and `OMS_EXPECTED_MANIFEST_SHA256`:
+   ```bash
+   modal secret create oms-worker-secrets --from-dotenv /path/to/modal-worker.env
+   rm -f /path/to/modal-worker.env
+   ```
+4. Deploy the single-container CPU wake endpoint (`max_containers=1`, `scaledown_window=90`) + single-container L4 GPU worker (`max_containers=1`, `scaledown_window=60`), built from a digest-pinned `python:3.12.9-slim-bookworm` base image and version-pinned `git`/`ffmpeg` apt packages:
+   ```bash
+   modal deploy worker/modal_worker.py
+   ```
+   Copy the printed `wake_worker` HTTPS URL.
+5. Configure your VPS control-plane `.env` and restart the `app` container:
+   ```bash
+   SERVERLESS_PROVIDER=modal
+   SERVERLESS_WAKE_URL="https://<your-modal-workspace>--open-music-studio-worker-wake-worker.modal.run"
+   SERVERLESS_WAKE_TOKEN="<same-wake-token>"
+   SERVERLESS_WAKE_COOLDOWN_SECONDS=30
+   ```
+   *(For custom providers such as RunPod Serverless, set `SERVERLESS_PROVIDER=webhook` and point `SERVERLESS_WAKE_URL` at any HTTPS endpoint verifying the webhook contract below.)*
+
+### Wake Webhook Security Contract
+- **Method & headers:** `POST` JSON (`{"event":"oms.worker.wake","reason":"...","queued_jobs":1,"timestamp":<unix_sec>,"nonce":"<random>"}`) with `X-OMS-Timestamp: <unix_sec>`, `X-OMS-Nonce: <urlsafe_nonce>`, and `X-OMS-Signature: sha256=<hmac_sha256_hex>` signed over `<timestamp>.<nonce>.<raw_body>`. The raw `SERVERLESS_WAKE_TOKEN` is never transmitted on the wire.
+- **Control-plane SSRF & abuse protections:** `Settings.is_production()` fails closed for any `APP_ENV` outside `development`/`dev`/`test`/`testing`/`local`. Production requires `https://`, blocks embedded URL credentials, blocks non-canonical numeric literals and loopback/private/link-local/CGNAT/NAT64 targets, performs a single DNS lookup and pins the validated IP with RFC-compliant bracketed IPv6 `Host` headers and IDNA-encoded TLS SNI (`sni_hostname`, omitted for IP literals), disables HTTP redirects (`follow_redirects=False`), streams responses without buffering the body, enforces a 10-second timeout, prevents duplicate in-flight wakes, applies bounded exponential backoff on wake failures (default `5s` up to `SERVERLESS_WAKE_COOLDOWN_SECONDS`) with sequence-token ownership so stale failures never flicker the UI, enforces a per-user `120s` cooldown and audit events (`batch.paused`, `batch.resumed`) on batch pause/resume, and scrubs secrets from logs.
+- **Worker-side protections:** `modal_worker.py` isolates `oms-wake-secrets` (`SERVERLESS_WAKE_TOKEN` only) from `oms-worker-secrets` (`OMS_WORKER_URL`, `OMS_WORKER_TOKEN`, `OMS_EXPECTED_MANIFEST_SHA256`), runs `wake_worker` with `max_containers=1` and `scaledown_window=90`, caps incoming bodies at 4 KB with a 5-second pre-auth read timeout (`HTTP 408` on timeout, `HTTP 413` if oversized), enforces a strong `>=32`-character non-placeholder `SERVERLESS_WAKE_TOKEN`, verifies ASCII timestamp skew (`±30s`, full `60s` window strictly shorter than `scaledown_window=90`), nonce format, a bounded replay cache plus a shared `oms-wake-nonces` Modal `Dict` surviving container cold starts, HMAC signature using UTF-8 constant-time comparison, and JSON payload binding (`event == "oms.worker.wake"` and `body.nonce == X-OMS-Nonce`) before spawning the GPU container. Rejections log causes internally with generic HTTP 401/400/408/413/503 bodies (`503 service_unavailable` on transient shared-store or spawn errors without burning the local nonce). Both Modal Volumes mount read-only at runtime with `OMS_EXPECTED_MANIFEST_SHA256` manifest verification, `TORCH_FORCE_WEIGHTS_ONLY_LOAD=1`, `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, and per-file SHA-256 verification across all non-`.lock` files.
+- **Manual trigger (Admin):** `POST /api/worker-control/wake` (admin-only, audited as `worker.wake_requested`).
+
+---
+
 ## 6. Monitoring, Alerts, Backups & User Data Erasure
 
 ### Health, Metrics & Alert Thresholds

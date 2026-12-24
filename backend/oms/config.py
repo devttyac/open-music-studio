@@ -19,6 +19,7 @@ _WEAK_SECRET_PREFIXES = (
     "secret",
     "password",
 )
+_NON_PROD_ENVS = frozenset({"development", "dev", "test", "testing", "local"})
 
 _DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -67,6 +68,12 @@ class Settings(BaseSettings):
     default_idle_shutdown_minutes: int = Field(default=15, ge=1, le=240)
     cu_rate_l4_per_hour: float = Field(default=3.0, gt=0.0, le=100.0)
     cu_rate_a100_per_hour: float = Field(default=11.0, gt=0.0, le=200.0)
+
+    # 3b. Optional Serverless 0-Idle GPU Auto-Wake Adapter
+    serverless_provider: str = Field(default="none")
+    serverless_wake_url: str | None = Field(default=None)
+    serverless_wake_token: str | None = Field(default=None)
+    serverless_wake_cooldown_seconds: int = Field(default=30, ge=5, le=600)
 
     # 4. Media & Upload Limits
     max_upload_bytes: int = Field(default=50 * 1024 * 1024, ge=1024)
@@ -118,10 +125,21 @@ class Settings(BaseSettings):
             raise ValueError("WORKER_TOKENS_JSON must be a JSON object mapping non-empty worker_id to token")
         return value
 
+    @field_validator("serverless_provider")
+    @classmethod
+    def _validate_serverless_provider(cls, value: str) -> str:
+        lowered = (value or "none").strip().lower()
+        if lowered not in {"none", "modal", "webhook"}:
+            raise ValueError("SERVERLESS_PROVIDER must be one of: none, modal, webhook")
+        return lowered
+
+    def is_production(self) -> bool:
+        """Fail closed: any APP_ENV outside the explicit non-production allowlist enforces production guards."""
+        return (self.app_env or "").strip().lower() not in _NON_PROD_ENVS
+
     @model_validator(mode="after")
     def _validate_secrets(self) -> "Settings":
-        env = self.app_env.lower()
-        is_prod = env in {"production", "prod", "staging"}
+        is_prod = self.is_production()
 
         if is_prod:
             if not self._is_strong_secret(self.session_secret, min_len=32):
@@ -144,6 +162,23 @@ class Settings(BaseSettings):
             if not self.worker_bearer_token:
                 raise ValueError(
                     "WORKER_BEARER_TOKEN must be provided explicitly (no hardcoded default token)"
+                )
+
+        if self.serverless_provider != "none":
+            from oms.serverless import validate_serverless_wake_url
+
+            validate_serverless_wake_url(
+                self.serverless_wake_url or "",
+                allow_insecure_localhost=not is_prod,
+            )
+            if is_prod:
+                if not self._is_strong_secret(self.serverless_wake_token or "", min_len=32):
+                    raise ValueError(
+                        "SERVERLESS_WAKE_TOKEN must be a non-placeholder random string of at least 32 characters in production"
+                    )
+            elif not (self.serverless_wake_token or "").strip():
+                raise ValueError(
+                    "SERVERLESS_WAKE_TOKEN must be provided when SERVERLESS_PROVIDER is enabled"
                 )
         return self
 

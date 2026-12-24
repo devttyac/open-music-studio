@@ -36,6 +36,7 @@ from oms.routers import (
 )
 from oms.scheduler import FairJobScheduler
 from oms.security import SlidingWindowRateLimiter
+from oms.serverless import build_wake_coordinator
 from oms.sse import SSEBroker
 from oms.storage import PathTraversalError, StorageManager
 
@@ -57,7 +58,6 @@ _DEFAULT_CSP = (
 )
 
 _RESERVED_NON_SPA_EXACT = frozenset({"api", "healthz", "readyz", "metrics"})
-_PROD_ENVS = frozenset({"production", "prod", "staging"})
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
@@ -101,6 +101,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         max_attempts=cfg.rate_limit_max_attempts,
         window_seconds=cfg.rate_limit_window_seconds,
     )
+    wake_coordinator = build_wake_coordinator(cfg, sse_broker)
 
     @contextlib.asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
@@ -116,13 +117,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 reaper_task = asyncio.create_task(_lease_reaper_loop(app_instance))
             yield
         finally:
+            await wake_coordinator.aclose()
             if reaper_task is not None:
                 reaper_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await reaper_task
             await engine.dispose()
 
-    is_prod_like = cfg.app_env.lower() in _PROD_ENVS
+    is_prod_like = cfg.is_production()
     app = FastAPI(
         title="Open Music Studio",
         version="0.1.0",
@@ -140,6 +142,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.scheduler = scheduler
     app.state.metrics = metrics
     app.state.rate_limiter = rate_limiter
+    app.state.wake_coordinator = wake_coordinator
 
     @app.exception_handler(PathTraversalError)
     async def _handle_path_traversal(_request: Request, _exc: PathTraversalError) -> JSONResponse:

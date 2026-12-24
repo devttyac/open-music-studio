@@ -26,11 +26,16 @@ from oms.models import AudioSeed, BatchJob, Job, Track, Workspace, utcnow
 from oms.scheduler import refresh_batch_status
 from oms.schemas import BatchCreateRequest, BatchDetailOut, BatchItemSpec, BatchJobOut, JobOut
 from oms.security import build_struq_envelope, sanitize_untrusted_text
+from oms.serverless import ServerlessWakeCoordinator
 from oms.sse import SSEBroker
 
 router = APIRouter(prefix="/api/batches", tags=["batches"])
 
 _MAX_BATCH_ITEMS = 100
+
+
+def get_wake_coordinator(request: Request) -> ServerlessWakeCoordinator:
+    return request.app.state.wake_coordinator
 
 
 def _parse_csv_items(csv_text: str) -> list[BatchItemSpec]:
@@ -118,6 +123,7 @@ async def create_batch(
     ctx: AuthContext = Depends(require_user),
     db: AsyncSession = Depends(get_db),
     sse_broker: SSEBroker = Depends(get_sse_broker),
+    wake_coordinator: ServerlessWakeCoordinator = Depends(get_wake_coordinator),
 ) -> BatchDetailOut:
     assert_owned(await db.get(Workspace, body.workspace_id), ctx.user, "Workspace")
 
@@ -228,6 +234,13 @@ async def create_batch(
         "batch_update",
         {"batch_id": batch.id, "status": batch.status, "total_items": batch.total_items},
     )
+    await wake_coordinator.maybe_wake_background(
+        db,
+        reason="batch_enqueued",
+        job_count=len(created_jobs),
+        user_id=ctx.user.id,
+        min_user_cooldown_seconds=wake_coordinator.cooldown_seconds,
+    )
     base = BatchJobOut.model_validate(batch).model_dump()
     return BatchDetailOut(**base, jobs=[JobOut.model_validate(j) for j in created_jobs])
 
@@ -251,6 +264,7 @@ async def get_batch_detail(
 @router.post("/{batch_id}/pause", response_model=BatchJobOut)
 async def pause_batch(
     batch_id: str,
+    request: Request,
     ctx: AuthContext = Depends(require_user),
     db: AsyncSession = Depends(get_db),
     sse_broker: SSEBroker = Depends(get_sse_broker),
@@ -261,6 +275,15 @@ async def pause_batch(
     batch.status = "paused"
     batch.updated_at = utcnow()
     await db.commit()
+    await append_audit_event(
+        db,
+        actor_user_id=ctx.user.id,
+        action="batch.paused",
+        target_type="batch_job",
+        target_id=batch.id,
+        ip_address=get_client_ip(request),
+        correlation_id=get_correlation_id(request),
+    )
     await db.refresh(batch)
     sse_broker.publish(ctx.user.id, "batch_update", {"batch_id": batch.id, "status": batch.status})
     return BatchJobOut.model_validate(batch)
@@ -269,9 +292,11 @@ async def pause_batch(
 @router.post("/{batch_id}/resume", response_model=BatchJobOut)
 async def resume_batch(
     batch_id: str,
+    request: Request,
     ctx: AuthContext = Depends(require_user),
     db: AsyncSession = Depends(get_db),
     sse_broker: SSEBroker = Depends(get_sse_broker),
+    wake_coordinator: ServerlessWakeCoordinator = Depends(get_wake_coordinator),
 ) -> BatchJobOut:
     batch = assert_owned(await db.get(BatchJob, batch_id), ctx.user, "Batch job")
     if batch.status != "paused":
@@ -279,8 +304,32 @@ async def resume_batch(
     batch.status = "queued"
     await refresh_batch_status(db, batch.id)
     await db.commit()
+    await append_audit_event(
+        db,
+        actor_user_id=ctx.user.id,
+        action="batch.resumed",
+        target_type="batch_job",
+        target_id=batch.id,
+        ip_address=get_client_ip(request),
+        correlation_id=get_correlation_id(request),
+    )
     await db.refresh(batch)
     sse_broker.publish(ctx.user.id, "batch_update", {"batch_id": batch.id, "status": batch.status})
+    queued_count = len(
+        (
+            await db.execute(
+                select(Job.id).where(Job.batch_job_id == batch.id, Job.status == "queued")
+            )
+        ).scalars().all()
+    )
+    if queued_count > 0:
+        await wake_coordinator.maybe_wake_background(
+            db,
+            reason="batch_resumed",
+            job_count=queued_count,
+            user_id=ctx.user.id,
+            min_user_cooldown_seconds=wake_coordinator.resume_cooldown_seconds,
+        )
     return BatchJobOut.model_validate(batch)
 
 

@@ -25,9 +25,14 @@ from oms.models import AudioSeed, BatchJob, Job, Track, TrackStem, WorkerHeartbe
 from oms.scheduler import refresh_batch_status
 from oms.schemas import JobEnqueueResponse, JobOut, JobSubmitRequest
 from oms.security import build_struq_envelope, sanitize_untrusted_text
+from oms.serverless import ServerlessWakeCoordinator
 from oms.sse import SSEBroker
 
 router = APIRouter(tags=["jobs"])
+
+
+def get_wake_coordinator(request: Request) -> ServerlessWakeCoordinator:
+    return request.app.state.wake_coordinator
 
 
 async def _enqueue_job_request(
@@ -35,6 +40,7 @@ async def _enqueue_job_request(
     ctx: AuthContext,
     db: AsyncSession,
     sse_broker: SSEBroker,
+    wake_coordinator: ServerlessWakeCoordinator | None = None,
 ) -> JobEnqueueResponse:
     assert_owned(await db.get(Workspace, body.workspace_id), ctx.user, "Workspace")
 
@@ -136,6 +142,15 @@ async def _enqueue_job_request(
             {"job_id": job.id, "status": job.status, "job_type": job.job_type},
         )
 
+    if wake_coordinator is not None:
+        await wake_coordinator.maybe_wake_background(
+            db,
+            reason="job_enqueued",
+            job_count=len(created),
+            user_id=ctx.user.id,
+            min_user_cooldown_seconds=wake_coordinator.cooldown_seconds,
+        )
+
     return JobEnqueueResponse(
         batch_job_id=batch_job.id if batch_job else None,
         job_ids=[j.id for j in created],
@@ -149,8 +164,9 @@ async def submit_jobs(
     ctx: AuthContext = Depends(require_user),
     db: AsyncSession = Depends(get_db),
     sse_broker: SSEBroker = Depends(get_sse_broker),
+    wake_coordinator: ServerlessWakeCoordinator = Depends(get_wake_coordinator),
 ) -> JobEnqueueResponse:
-    return await _enqueue_job_request(body, ctx, db, sse_broker)
+    return await _enqueue_job_request(body, ctx, db, sse_broker, wake_coordinator)
 
 
 @router.post("/api/jobs/generate", response_model=JobEnqueueResponse, status_code=status.HTTP_202_ACCEPTED)
@@ -159,8 +175,9 @@ async def submit_jobs_generate_alias(
     ctx: AuthContext = Depends(require_user),
     db: AsyncSession = Depends(get_db),
     sse_broker: SSEBroker = Depends(get_sse_broker),
+    wake_coordinator: ServerlessWakeCoordinator = Depends(get_wake_coordinator),
 ) -> JobEnqueueResponse:
-    return await _enqueue_job_request(body, ctx, db, sse_broker)
+    return await _enqueue_job_request(body, ctx, db, sse_broker, wake_coordinator)
 
 
 @router.get("/api/jobs", response_model=list[JobOut])
@@ -327,3 +344,35 @@ async def request_gpu_shutdown(
     )
     sse_broker.publish_global("worker_status", {"status": "draining", "workers": updated_ids})
     return {"status": "draining", "workers": updated_ids}
+
+
+@router.post("/api/worker-control/wake", status_code=status.HTTP_202_ACCEPTED)
+async def request_gpu_wake(
+    request: Request,
+    ctx: AuthContext = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+    wake_coordinator: ServerlessWakeCoordinator = Depends(get_wake_coordinator),
+) -> dict[str, object]:
+    """Admin-only manual wake trigger for configured serverless GPU worker."""
+    result = await wake_coordinator.maybe_wake(
+        db,
+        reason="admin_manual_wake",
+        job_count=0,
+        force=True,
+    )
+    await append_audit_event(
+        db,
+        action="worker.wake_requested",
+        actor_user_id=ctx.user.id,
+        target_type="worker",
+        target_id=result.provider,
+        ip_address=get_client_ip(request),
+        correlation_id=get_correlation_id(request),
+        metadata={"status": result.status, "triggered": result.triggered, "provider": result.provider},
+    )
+    return {
+        "triggered": result.triggered,
+        "status": result.status,
+        "provider": result.provider,
+        "detail": result.detail,
+    }
