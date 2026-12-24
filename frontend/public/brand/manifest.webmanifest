@@ -1,0 +1,24 @@
+{
+  "name": "Open Music Studio",
+  "short_name": "Music Studio",
+  "description": "Self-hosted open-source AI music studio for text-to-music, audio-conditioned covers, section repainting, and 4-stem mixing.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#F5F3EF",
+  "theme_color": "#181614",
+  "icons": [
+    {
+      "src": "/brand/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/brand/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+# Prebuilt GHCR image overlay for Dockge / registry-based deployments.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.ghcr.yml --profile tailscale up -d
+# Pin OMS_IMAGE_DIGEST to the 64-hex SHA-256 digest of the published image, e.g.:
+#   OMS_IMAGE_DIGEST=<64-hex-digest>
+services:
+  app:
+    image: ghcr.io/devttyac/open-music-studio@sha256:${OMS_IMAGE_DIGEST:?Set OMS_IMAGE_DIGEST to the 64-hex SHA-256 digest of the published GHCR image in .env}

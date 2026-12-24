@@ -1,0 +1,51 @@
+{
+  "groups": {
+    "group:open-music-users": [
+      "alice@example.com",
+      "bob@example.com"
+    ]
+  },
+  "tagOwners": {
+    "tag:open-music-studio": [
+      "autogroup:admin"
+    ]
+  },
+  "grants": [
+    {
+      "src": [
+        "group:open-music-users"
+      ],
+      "dst": [
+        "tag:open-music-studio"
+      ],
+      "ip": [
+        "tcp:443"
+      ]
+    },
+    {
+      "src": [
+        "autogroup:admin"
+      ],
+      "dst": [
+        "tag:open-music-studio"
+      ],
+      "ip": [
+        "tcp:443"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "src": "alice@example.com",
+      "accept": [
+        "tag:open-music-studio:443"
+      ],
+      "deny": [
+        "tag:open-music-studio:80",
+        "tag:open-music-studio:22",
+        "tag:open-music-studio:8000",
+        "tag:open-music-studio:8384"
+      ]
+    }
+  ]
+}

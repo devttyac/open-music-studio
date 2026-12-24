@@ -1,0 +1,191 @@
+# Open Music Studio — Operations & Deployment Guide
+
+This guide covers self-hosting the Open Music Studio control plane on a Linux VPS with Docker Compose, isolating studio users via a scoped userspace Tailscale sidecar, exposing `/api/worker/*` safely over public HTTPS, encrypting stored media at rest, and operating the Google Colab Ultra GPU worker.
+
+---
+
+## 1. Architecture Overview
+
+Open Music Studio separates **always-on control & storage** from **on-demand GPU compute**:
+
+- **VPS Control Plane (`docker-compose.yml`):**
+  - `app`: FastAPI web/API backend (`python:3.12.9-slim-bookworm`, non-root `oms` UID `1000`, `read_only: true`, `cap_drop: [ALL]`), SQLite WAL database (or optional PostgreSQL via `DATABASE_URL`), persistent local-disk media storage (`STORAGE_ROOT`), `ffmpeg` normalization pipeline, lease reaper, and housekeeping scheduler.
+  - `nginx`: Unprivileged dual-listener TLS reverse proxy (`nginxinc/nginx-unprivileged:1.27.4-alpine`, `cap_drop: [ALL]`, `read_only: true`). Public HTTPS (`443 -> 8443`, `PUBLIC_WORKER_DOMAIN`) allows **only** `/api/worker/*` (`client_max_body_size 160M`) and returns HTTP `404` for every other path. The private Tailscale listener (`:8080`) serves the Studio UI, `/api/*`, and authenticated/loopback `/metrics`.
+  - `tailscale`: Scoped userspace sidecar (`tailscale/tailscale:v1.82.0`, `TS_USERSPACE=true`, `cap_drop: [ALL]`, zero `CAP_SYS_MODULE`) tagged `tag:open-music-studio` so invited users access Open Music Studio over HTTPS without reaching VPS SSH, local LAN subnets, or other tailnet machines.
+- **Stateless GPU Worker (Google Colab Ultra — L4 24 GB or A100):**
+  - Connects outbound over HTTPS to `https://<PUBLIC_WORKER_DOMAIN>/api/worker/*` with `OMS_WORKER_TOKEN`.
+  - Optionally caches model weights in an isolated Google Drive subdirectory (`/content/drive/MyDrive/oms_model_cache_isolated`) or ephemeral local SSD.
+  - Releases the GPU runtime automatically via `google.colab.runtime.unassign()` after idle timeout, hard CU/wall-clock cap, or operator **Shut Down GPU**.
+
+---
+
+## 2. VPS Prerequisites, Disk Encryption & First-Time Deployment
+
+### Prerequisites & Disk Encryption at Rest
+- Linux VPS with Docker Engine (`>= 24`) and Docker Compose v2 (`docker compose`).
+- **Full-Disk Encryption (LUKS / dm-crypt) Required:** Provision `./data` (SQLite/PostgreSQL database) and `./storage` (user voice recordings, audio seeds, master tracks, stems) on a **LUKS-encrypted volume** (or cloud provider KMS-encrypted block volume) so stored audio and TOTP metadata remain protected at rest.
+- A domain or subdomain (`PUBLIC_WORKER_DOMAIN`, e.g., `worker.example.com`) pointing to your VPS public IP for TLS certificates placed at `./infra/nginx/certs/fullchain.pem` and `./infra/nginx/certs/privkey.pem`.
+- A Tailscale tailnet with ACL tag `tag:open-music-studio` configured (see Section 3).
+- Sufficient local disk space for audio storage (`>= 20 GB` recommended for active studios).
+
+### Configuration & Bootstrap Steps
+1. Clone the repository and create your environment file from the template:
+   ```bash
+   cp .env.example .env
+   chmod 600 .env
+   ```
+2. Generate strong random secrets for `SESSION_SECRET`, `MFA_ENCRYPTION_KEY`, `WORKER_BEARER_TOKEN`, and `METRICS_BEARER_TOKEN`:
+   ```bash
+   python3 -c "import secrets; print('SESSION_SECRET=' + secrets.token_hex(32))"
+   python3 -c "import secrets; print('MFA_ENCRYPTION_KEY=' + secrets.token_hex(32))"
+   python3 -c "import secrets; print('WORKER_BEARER_TOKEN=' + secrets.token_urlsafe(48))"
+   python3 -c "import secrets; print('METRICS_BEARER_TOKEN=' + secrets.token_urlsafe(32))"
+   ```
+3. Set `BOOTSTRAP_ADMIN_EMAIL`, `PUBLIC_WORKER_DOMAIN`, `TS_AUTHKEY`, `TRUSTED_PROXIES`, and desired default quotas/retention intervals in `.env`.
+4. Launch the production stack (with scoped Tailscale sidecar):
+   ```bash
+   docker compose --profile tailscale up -d --build
+   ```
+   *(For local development with loopback-only host bindings on `127.0.0.1:8000` and `127.0.0.1:8080`, run `docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build`.)*
+5. Bind Tailscale Serve exclusively to the private Nginx Studio listener:
+   ```bash
+   docker compose exec tailscale tailscale serve --bg http://nginx:8080
+   ```
+   *(If running behind an existing Nginx Proxy Manager on a shared Docker network, point `upstream oms_app` in your VPS-local `nginx.conf` to an unambiguous container name such as `open-music-studio-app:8000` instead of `app:8000` to avoid Docker DNS collisions. If public inbound TCP `443` is blocked by your VPS firewall, bind `127.0.0.1:18443:8443` on `nginx` and expose only `/api/worker/*` via `sudo tailscale funnel --bg --https=8443 https+insecure://127.0.0.1:18443`.)*
+6. Run initial database migrations before creating users:
+   ```bash
+   docker compose exec app alembic -c /app/backend/alembic.ini upgrade head
+   ```
+7. Provision the initial administrator account interactively via CLI (passwords are never printed to container startup logs or stored in `.env`):
+   ```bash
+   docker compose exec app python -m oms.cli bootstrap-admin
+   ```
+   Log in over your Tailscale HTTPS URL and complete mandatory TOTP MFA enrollment immediately.
+
+### Dockge Direct Install (Prebuilt GHCR Image)
+Instead of cloning the repository and building locally, you can deploy the prebuilt multi-arch image (`linux/amd64`, `linux/arm64`) published to GitHub Container Registry by `.github/workflows/publish-image.yml` using the `docker-compose.ghcr.yml` overlay:
+
+1. Create a stack directory (e.g., `/opt/stacks/open-music-studio`) with:
+   - `docker-compose.yml` and `docker-compose.ghcr.yml` (set `OMS_IMAGE_DIGEST=<64-hex-sha256-digest>` in `.env` — copy the digest from the GHCR package page or the `publish-image.yml` workflow output after the first release tag publish; mutable tags are rejected by `docker-compose.ghcr.yml`)
+   - `./infra/nginx/nginx.conf` (copied from `infra/nginx/nginx.conf`) and TLS certs in `./infra/nginx/certs/` (matching the volume paths in `docker-compose.yml`)
+   - `.env` (`chmod 600 .env`) populated from `.env.example` with generated secrets and `OMS_IMAGE_DIGEST`
+   - Pre-created writable directories owned by UID `1000:1000` (since `app` runs as non-root `oms` with `read_only: true`):
+     ```bash
+     mkdir -p data storage && chown -R 1000:1000 data storage
+     ```
+   - Ensure the `ghcr.io/devttyac/open-music-studio` package is set to **public** (or authenticate Dockge's Docker host to `ghcr.io` with a read-packages token).
+2. In **Dockge**, deploy using both files (`docker compose -f docker-compose.yml -f docker-compose.ghcr.yml up -d`) or merge the `image: ghcr.io/devttyac/open-music-studio@sha256:<64-hex-digest>` line into `compose.yaml`.
+3. Run migrations and bootstrap your admin account:
+   ```bash
+   docker compose exec app alembic -c /app/backend/alembic.ini upgrade head
+   docker compose exec app python -m oms.cli bootstrap-admin
+   ```
+
+---
+
+## 3. Scoped Tailscale Sidecar Isolation
+
+Never grant invited studio users broad access to your VPS host or personal tailnet. Configure your Tailscale ACL policy using `infra/tailscale/acl-template.json`:
+
+1. Define `tagOwners` for `tag:open-music-studio` (owned strictly by `autogroup:admin`).
+2. Create an ephemeral auth key scoped to `tag:open-music-studio`.
+3. Add an explicit grant allowing `group:open-music-users` **TCP port `443` ONLY** to `tag:open-music-studio`:
+   - Plaintext TCP `80` is denied.
+   - SSH (`port 22`), direct app port (`8000`), Syncthing (`8384`), LAN subnet routers, and other tailnet machines are denied.
+
+---
+
+## 4. Database Mode: SQLite WAL vs PostgreSQL
+
+- **Default (SQLite WAL):** Zero extra containers. Runs with `PRAGMA journal_mode=WAL`, `synchronous=NORMAL`, and `foreign_keys=ON`. Suitable for solo creators and small multi-user studios (up to ~10–15 concurrent users).
+- **Optional PostgreSQL:** Uncomment the `postgres` profile in `docker-compose.yml`, set `POSTGRES_PASSWORD` and `DATABASE_URL=postgresql+asyncpg://oms:<password>@postgres:5432/oms` in `.env`, and start with `docker compose --profile postgres --profile tailscale up -d`. Alembic migrations (`alembic upgrade head`) target both SQLite and PostgreSQL identically.
+
+---
+
+## 5. Starting & Managing the Google Colab Ultra Worker
+
+1. Open `worker/colab_worker.ipynb` in Google Colab and select an **L4 (24 GB)** or **A100** runtime.
+2. In Cell 1, decide whether to mount an isolated Google Drive cache (`USE_DRIVE_CACHE = True`, scoped strictly to `/content/drive/MyDrive/oms_model_cache_isolated`) or keep `USE_DRIVE_CACHE = False` for ephemeral SSD only. **Do not mount a personal Google Drive containing sensitive files.**
+3. Cell 1 sets `TORCH_FORCE_WEIGHTS_ONLY_LOAD=1` before importing PyTorch; Cell 2 enforces fail-closed 40-character commit SHA pinning (`OMS_ACESTEP_COMMIT_SHA=2e59c9d00d62c86ddb3d3b779203a20663f001f7`), automatically selects the matching hash-locked dependency file (`worker/requirements-gpu.txt` for Python 3.12 or `worker/requirements-gpu-py313.txt` for Python 3.13 / Colab), and imports the canonical `verify_model_weight_manifest` from `oms_worker.py` (rejecting cache symlinks and any unlisted non-.lock files, and **failing closed** if `OMS_MODEL_SHA256_MANIFEST` is unset; set `OMS_ALLOW_UNVERIFIED_WEIGHTS=true` only during initial weight download before generating your SHA-256 manifest).
+4. Supply `OMS_WORKER_URL=https://<PUBLIC_WORKER_DOMAIN>` and `OMS_WORKER_TOKEN` via **Colab Secrets** (never hardcode tokens in notebook cells).
+5. Start Cell 4. Confirm the Top Bar GPU pill turns sage-green (`GPU Ready`).
+6. **Compute Unit Protection:**
+   - Default idle auto-shutdown is `15 minutes` (`DEFAULT_IDLE_SHUTDOWN_MINUTES`).
+   - Hard session safety caps (`OMS_MAX_SESSION_CU=25.0`, `OMS_MAX_SESSION_WALL_SECONDS=14400`) and a `finally: runtime.unassign()` guard prevent runaway billing even on crash.
+   - Clicking **Shut Down GPU** in the web UI drains any active job cleanly and shuts down the Colab runtime automatically.
+
+---
+
+## 5b. Running the Model Locally (Without Google Colab)
+
+You can run the exact same stateless worker on your own Linux or Windows/WSL2 machine with an NVIDIA CUDA GPU instead of Google Colab.
+
+### Hardware & System Requirements
+- **GPU:** NVIDIA CUDA GPU with **12–16 GB VRAM minimum** recommended (**24 GB** ideal for longer tracks). ACE-Step 1.5 and Demucs (`htdemucs`) automatically unload sequentially between jobs to fit on a single GPU.
+- **Software:** Python `3.12` or `3.13` (matching the provided hash-locked GPU requirement files), CUDA-enabled PyTorch, `git`, and `ffmpeg`.
+- **Disk:** ~15–20 GB free for ACE-Step 1.5, Qwen 5Hz-LM, and Demucs model checkpoints.
+
+### Setup Steps
+1. Create a virtual environment and install the worker plus hash-pinned GPU dependencies from `worker/requirements-gpu.txt`:
+   ```bash
+   python3.12 -m venv .venv-worker
+   source .venv-worker/bin/activate
+   pip install --require-hashes -r worker/requirements-gpu.txt
+   pip install --no-deps -e ./worker
+   ```
+   *(The lockfiles target Linux `x86_64` with explicit `torch`, `torchvision`, and `torchaudio` pins: `worker/requirements-gpu.txt` for Python 3.12 and `worker/requirements-gpu-py313.txt` for Python 3.13 / Colab. Match your CUDA driver build if installing on Windows/WSL2 or another platform.)*
+2. Clone and install upstream **ACE-Step 1.5** at the verified commit SHA:
+   ```bash
+   git clone --depth 1 https://github.com/ACE-Music/ACE-Step-1.5.git ./ACE-Step-1.5
+   git -C ./ACE-Step-1.5 fetch --depth 1 origin 2e59c9d00d62c86ddb3d3b779203a20663f001f7
+   git -C ./ACE-Step-1.5 checkout --detach 2e59c9d00d62c86ddb3d3b779203a20663f001f7
+   pip install --no-build-isolation --no-deps ./ACE-Step-1.5
+   ```
+   *(If running Python `3.13`, add `--ignore-requires-python` to the `pip install` command above because upstream ACE-Step 1.5 declares `requires-python>=3.11,<3.13`.)*
+3. Export your worker configuration and start the worker:
+   ```bash
+   export OMS_WORKER_URL="https://worker.example.com"
+   export OMS_WORKER_TOKEN="<your-worker-bearer-token>"
+   export OMS_WORKER_ID="local-gpu-1"
+   export OMS_IDLE_SHUTDOWN_MINUTES="0"
+   export OMS_MAX_SESSION_CU="0"
+   export OMS_MAX_SESSION_WALL_SECONDS="0"
+   export OMS_LOCAL_CACHE_DIR="$HOME/.cache/oms-model-cache"
+   export OMS_MODEL_SHA256_MANIFEST="/path/to/model-manifest.json"
+   export TORCH_FORCE_WEIGHTS_ONLY_LOAD="1"
+   python worker/oms_worker.py --engine gpu
+   ```
+   - **Fail-closed weight verification:** Set `OMS_MODEL_SHA256_MANIFEST` to a JSON object mapping every model weight, tokenizer, and config relative path (all non-.lock files) inside `OMS_LOCAL_CACHE_DIR` to its 64-hex SHA-256 digest. Set `OMS_ALLOW_UNVERIFIED_WEIGHTS="true"` **only** during initial first-time weight download before generating your manifest.
+   - **Same-machine local dev:** If the worker runs on the same host as the control plane without TLS, set `OMS_WORKER_URL="http://127.0.0.1:8000"` and `OMS_ALLOW_INSECURE_LOCALHOST="true"` (only loopback hosts are allowed over plain HTTP).
+   - **No auto-shutdown:** Setting `OMS_IDLE_SHUTDOWN_MINUTES="0"`, `OMS_MAX_SESSION_CU="0"`, and `OMS_MAX_SESSION_WALL_SECONDS="0"` disables idle shutdown and Colab session caps so the local worker stays listening indefinitely (`google.colab.runtime.unassign()` is safely skipped outside Colab).
+   - **Persistent model cache:** Setting `OMS_LOCAL_CACHE_DIR` keeps checkpoints on persistent disk instead of `/tmp` (which is often a small `tmpfs` on Linux).
+
+---
+
+## 6. Monitoring, Alerts, Backups & User Data Erasure
+
+### Health, Metrics & Alert Thresholds
+- `GET /healthz`: Process liveness probe (`200 OK`).
+- `GET /readyz`: Verifies database queryability and writable `STORAGE_ROOT`.
+- `GET /metrics`: Private Prometheus metrics restricted to loopback or requests authenticated via `Authorization: Bearer <METRICS_BEARER_TOKEN>` (blocked on public `:443`).
+- **Recommended Prometheus Alert Rules:**
+  - `increase(oms_auth_failures_total[15m]) >= 10` — Alert on suspected Studio credential/TOTP brute-force activity.
+  - `increase(oms_worker_auth_failures_total[5m]) >= 5` — Alert immediately on unauthorized probes or misconfigured tokens hitting public `/api/worker/*`.
+- **Optional External Scheduler Telemetry (`ASOF_SPOOL_DIR`):** Leave blank for standard deployments. Operators running an external 3-state scheduler observatory can point `ASOF_SPOOL_DIR` to a mounted spool path to emit `started`/`succeeded`/`failed` housekeeping telemetry.
+
+### Backups
+Back up two directories on a daily encrypted schedule:
+- `./data/` (SQLite WAL checkpointed backup via `sqlite3 oms.db ".backup ..."` or `pg_dump` if using PostgreSQL).
+- `./storage/` (UUID audio seeds, master tracks, stems, and peak files).
+
+### Retention & Dry-Run Ad-Hoc Cleanup
+- Configure automated daily retention windows under **Admin → Housekeeping** (failed temp files, unstarred tracks, unused stems, expired sessions).
+- Before any manual ad-hoc cleanup deletes files, run **Dry-Run Preview** to inspect exact target counts and reclaimed bytes, then confirm deletion using the generated one-time `dry_run_token`.
+
+### User Data-Erasure Procedure (Offboarding / Deletion Request)
+To completely erase a user's stored audio and personal data:
+1. In **Admin → Users**, disable the user account immediately (revokes all active sessions).
+2. Remove the user from `group:open-music-users` in your Tailscale ACL policy.
+3. Delete the user's tracks, stems, audio seeds, drafts, and workspaces via Admin/CLI and remove their per-user storage directories (`storage/{seeds,tracks,stems,peaks}/<user_uuid>/`) on the VPS host.
+4. Note that tamper-evident `audit_events` retain minimal non-content security metadata (`actor_user_id` UUID, action, timestamp) to preserve hash-chain integrity; verify the chain afterward via **Admin → Audit → Verify Hash Chain**.
+5. Prune any expired offline backups on your normal encrypted backup retention schedule.

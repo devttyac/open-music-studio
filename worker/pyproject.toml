@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=69.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "open-music-studio-worker"
+version = "0.1.0"
+description = "Stateless outbound-HTTPS GPU worker for Open Music Studio (Google Colab Ultra / local mock)"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx==0.29.0",
+    "pydantic==2.14.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+]
+# GPU dependencies are installed inside the Google Colab Ultra runtime (see colab_worker.ipynb).
+# Per DP-CLAIM (CLAIM-01..CLAIM-03 in docs/DESIGN.md), ACE-Step 1.5 commit SHA and exact
+# PyTorch/torchaudio co-install pins are locked on the first live Colab Ultra L4 smoke run.
+gpu = [
+    "demucs==4.0.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

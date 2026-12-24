@@ -1,0 +1,610 @@
+/**
+ * Studio AppShell implementing Style 6:
+ * - Oatmeal-linen Left Nav Rail + Concept B Harmonic Monolith wordmark
+ * - Top Bar: Workspace picker (+ create), Live GPU Worker status pill, Drain & Shut Down GPU, Light/Dark toggle, User menu
+ * - Sticky Bottom Player: Play/Pause, Prev/Next, scrubber, volume, Audio Device menu, Star toggle, Open in Studio
+ */
+
+import React, { useState } from 'react';
+import {
+  Activity,
+  BookOpen,
+  FolderPlus,
+  Headphones,
+  Layers,
+  Library,
+  LogOut,
+  Menu,
+  Mic,
+  Moon,
+  Pause,
+  Play,
+  Power,
+  Shield,
+  SkipBack,
+  SkipForward,
+  Sliders,
+  Sparkles,
+  Star,
+  Sun,
+  User as UserIcon,
+  Volume2,
+  X,
+} from 'lucide-react';
+import type { NavView, TrackOut, UserProfileOut, WorkerTelemetry, WorkspaceOut } from '../types/api';
+import type { ResolvedTheme, ThemePreference } from '../utils/theme';
+import { formatTimecode } from '../utils/format';
+import { BrandMark } from './BrandMark';
+import { Slider } from './Slider';
+import { AudioDeviceMenu } from './AudioDeviceMenu';
+import { ConfirmDialog } from './ConfirmDialog';
+
+export interface AppShellProps {
+  user: UserProfileOut;
+  activeView: NavView;
+  onSelectView: (view: NavView) => void;
+  workspaces: WorkspaceOut[];
+  activeWorkspaceId: string;
+  onSelectWorkspace: (workspaceId: string) => void;
+  onCreateWorkspace: (name: string) => Promise<void>;
+  worker: WorkerTelemetry | null;
+  sseConnected: boolean;
+  onShutdownGpu: () => Promise<void>;
+  themePref: ThemePreference;
+  resolvedTheme: ResolvedTheme;
+  onChangeTheme: (pref: ThemePreference) => void;
+  onLogout: () => Promise<void>;
+  onRegenerateRecoveryCodes: (password: string, totpCode: string) => Promise<string[]>;
+  // Sticky bottom player state
+  currentTrack: TrackOut | null;
+  isPlaying: boolean;
+  currentTimeSec: number;
+  durationSec: number;
+  volume: number;
+  selectedOutputId: string;
+  onTogglePlay: () => void;
+  onPrevTrack: () => void;
+  onNextTrack: () => void;
+  onSeek: (sec: number) => void;
+  onVolumeChange: (vol: number) => void;
+  onSelectOutputDevice: (deviceId: string) => void;
+  onToggleStarCurrent: () => void;
+  onOpenCurrentInStudio: () => void;
+  children: React.ReactNode;
+}
+
+export const AppShell: React.FC<AppShellProps> = ({
+  user,
+  activeView,
+  onSelectView,
+  workspaces,
+  activeWorkspaceId,
+  onSelectWorkspace,
+  onCreateWorkspace,
+  worker,
+  sseConnected,
+  onShutdownGpu,
+  themePref,
+  resolvedTheme,
+  onChangeTheme,
+  onLogout,
+  onRegenerateRecoveryCodes,
+  currentTrack,
+  isPlaying,
+  currentTimeSec,
+  durationSec,
+  volume,
+  selectedOutputId,
+  onTogglePlay,
+  onPrevTrack,
+  onNextTrack,
+  onSeek,
+  onVolumeChange,
+  onSelectOutputDevice,
+  onToggleStarCurrent,
+  onOpenCurrentInStudio,
+  children,
+}) => {
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [creatingWs, setCreatingWs] = useState(false);
+  const [newWsName, setNewWsName] = useState('');
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [deviceMenuOpen, setDeviceMenuOpen] = useState(false);
+  const [shutdownDialogOpen, setShutdownDialogOpen] = useState(false);
+  const [shutdownBusy, setShutdownBusy] = useState(false);
+
+  // Recovery code regeneration modal state
+  const [regenOpen, setRegenOpen] = useState(false);
+  const [regenPassword, setRegenPassword] = useState('');
+  const [regenTotp, setRegenTotp] = useState('');
+  const [regenCodes, setRegenCodes] = useState<string[] | null>(null);
+  const [regenError, setRegenError] = useState<string | null>(null);
+  const [regenBusy, setRegenBusy] = useState(false);
+
+  const navItems: Array<{ id: NavView; label: string; icon: React.ReactNode; adminOnly?: boolean }> = [
+    { id: 'create', label: 'Create', icon: <Sparkles size={16} /> },
+    { id: 'studio', label: 'Studio', icon: <Sliders size={16} /> },
+    { id: 'library', label: 'Library', icon: <Library size={16} /> },
+    { id: 'seeds', label: 'Seeds & Voices', icon: <Mic size={16} /> },
+    { id: 'batches', label: 'Batch Queue', icon: <Layers size={16} /> },
+    { id: 'stats', label: 'Stats & Usage', icon: <Activity size={16} /> },
+    { id: 'admin', label: 'Admin', icon: <Shield size={16} />, adminOnly: true },
+    { id: 'wiki', label: 'Help & Ops Wiki', icon: <BookOpen size={16} /> },
+  ];
+
+  const workerStatus =
+    worker?.status === 'online' && worker.busy
+      ? 'busy'
+      : worker?.status || 'offline';
+  const gpuPillClass =
+    workerStatus === 'online'
+      ? 'gpu-pill is-online'
+      : workerStatus === 'busy'
+        ? 'gpu-pill is-busy'
+        : workerStatus === 'draining'
+          ? 'gpu-pill is-draining'
+          : 'gpu-pill';
+
+  const gpuPillLabel = (() => {
+    if (!worker || workerStatus === 'offline') {
+      return 'GPU Offline';
+    }
+    const autoOff =
+      workerStatus === 'online' && worker.auto_shutdown_remaining_sec > 0
+        ? ` · Auto-off ${formatTimecode(worker.auto_shutdown_remaining_sec)}`
+        : '';
+    const stateTxt =
+      workerStatus === 'online'
+        ? 'Online'
+        : workerStatus === 'busy'
+          ? 'Busy'
+          : 'Draining';
+    return `${stateTxt} · ${worker.gpu_model} · ${worker.estimated_cu_session.toFixed(2)} CU${autoOff}`;
+  })();
+
+  const handleCreateWsSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newWsName.trim()) return;
+    await onCreateWorkspace(newWsName.trim());
+    setNewWsName('');
+    setCreatingWs(false);
+  };
+
+  const handleConfirmShutdown = async () => {
+    setShutdownBusy(true);
+    try {
+      await onShutdownGpu();
+      setShutdownDialogOpen(false);
+    } finally {
+      setShutdownBusy(false);
+    }
+  };
+
+  const handleRegenSubmit = async () => {
+    setRegenError(null);
+    setRegenBusy(true);
+    try {
+      const codes = await onRegenerateRecoveryCodes(regenPassword, regenTotp);
+      setRegenCodes(codes);
+      setRegenPassword('');
+      setRegenTotp('');
+    } catch (err) {
+      setRegenError(err instanceof Error ? err.message : 'Unable to regenerate codes');
+    } finally {
+      setRegenBusy(false);
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      {/* LEFT OATMEAL-LINEN NAVIGATION RAIL */}
+      <aside className={`nav-rail${mobileNavOpen ? ' is-mobile-open' : ''}`} aria-label="Primary studio navigation">
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+          <button
+            type="button"
+            className="rail-wordmark"
+            onClick={() => {
+              onSelectView('create');
+              setMobileNavOpen(false);
+            }}
+          >
+            <BrandMark size={28} />
+            <span className="wordmark-stack">
+              <span className="wordmark-text">OPEN MUSIC</span>
+              <span className="wordmark-sub">Studio</span>
+            </span>
+          </button>
+          {mobileNavOpen && (
+            <button
+              type="button"
+              className="btn btn-icon btn-ghost"
+              aria-label="Close navigation"
+              onClick={() => setMobileNavOpen(false)}
+            >
+              <X size={16} />
+            </button>
+          )}
+        </div>
+
+        <nav>
+          <ul className="nav-list">
+            {navItems
+              .filter((item) => !item.adminOnly || user.role === 'admin')
+              .map((item) => (
+                <li key={item.id}>
+                  <button
+                    type="button"
+                    className={`nav-btn${activeView === item.id ? ' is-active' : ''}`}
+                    aria-current={activeView === item.id ? 'page' : undefined}
+                    onClick={() => {
+                      onSelectView(item.id);
+                      setMobileNavOpen(false);
+                    }}
+                  >
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </button>
+                </li>
+              ))}
+          </ul>
+        </nav>
+
+        <div className="nav-footer">
+          <div className="engine-pill">
+            <div>Engine: ACE-Step 1.5</div>
+            <div>Stems: Demucs htdemucs</div>
+            <div>Events: {sseConnected ? 'SSE Live' : 'Reconnecting'}</div>
+          </div>
+        </div>
+      </aside>
+
+      {/* RIGHT STUDIO COLUMN */}
+      <div className="studio-column">
+        <header className="topbar">
+          <div className="topbar-left">
+            <button
+              type="button"
+              className="btn btn-icon mobile-menu-btn"
+              aria-label="Open navigation menu"
+              onClick={() => setMobileNavOpen((prev) => !prev)}
+            >
+              <Menu size={16} />
+            </button>
+
+            <div className="workspace-picker">
+              <label htmlFor="oms-workspace-select" className="sr-only">
+                Active workspace
+              </label>
+              <select
+                id="oms-workspace-select"
+                className="workspace-select"
+                value={activeWorkspaceId}
+                onChange={(e) => onSelectWorkspace(e.target.value)}
+              >
+                {workspaces.map((ws) => (
+                  <option key={ws.id} value={ws.id}>
+                    {ws.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn btn-icon btn-ghost"
+                aria-label="Create workspace"
+                title="Create new workspace"
+                onClick={() => setCreatingWs((prev) => !prev)}
+              >
+                <FolderPlus size={15} />
+              </button>
+            </div>
+
+            {creatingWs && (
+              <form onSubmit={(e) => void handleCreateWsSubmit(e)} style={{ display: 'inline-flex', gap: 6 }}>
+                <input
+                  type="text"
+                  className="input"
+                  style={{ width: 165, padding: '5px 9px' }}
+                  placeholder="New workspace name"
+                  aria-label="New workspace name"
+                  value={newWsName}
+                  onChange={(e) => setNewWsName(e.target.value)}
+                  autoFocus
+                />
+                <button type="submit" className="btn btn-sm btn-primary">
+                  Add
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => setCreatingWs(false)}>
+                  Cancel
+                </button>
+              </form>
+            )}
+          </div>
+
+          <div className="topbar-right">
+            <div className={gpuPillClass} data-testid="gpu-status-pill" title="GPU Worker Telemetry">
+              <span className="status-dot" aria-hidden="true" />
+              <span>{gpuPillLabel}</span>
+            </div>
+
+            {user.role === 'admin' && (
+              <button
+                type="button"
+                className="btn btn-sm btn-tint-accent"
+                disabled={workerStatus === 'offline' || workerStatus === 'draining'}
+                onClick={() => setShutdownDialogOpen(true)}
+              >
+                <Power size={13} />
+                <span>Drain &amp; Shut Down GPU</span>
+              </button>
+            )}
+
+            <div className="theme-toggle" role="group" aria-label="Color theme">
+              <button
+                type="button"
+                className={`theme-toggle-btn${resolvedTheme === 'light' && themePref !== 'dark' ? ' is-active' : ''}`}
+                aria-pressed={resolvedTheme === 'light'}
+                onClick={() => onChangeTheme('light')}
+              >
+                <Sun size={13} />
+                <span>Light</span>
+              </button>
+              <button
+                type="button"
+                className={`theme-toggle-btn${resolvedTheme === 'dark' ? ' is-active' : ''}`}
+                aria-pressed={resolvedTheme === 'dark'}
+                onClick={() => onChangeTheme('dark')}
+              >
+                <Moon size={13} />
+                <span>Dark</span>
+              </button>
+            </div>
+
+            <div className="user-menu-wrap">
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-expanded={userMenuOpen}
+                aria-label="User menu"
+                onClick={() => setUserMenuOpen((prev) => !prev)}
+              >
+                <UserIcon size={14} />
+                <span>{user.display_name}</span>
+              </button>
+
+              {userMenuOpen && (
+                <div className="user-menu-pop">
+                  <div style={{ padding: '4px 6px' }}>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>{user.display_name}</div>
+                    <div style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>{user.email}</div>
+                    <span className="badge badge-slate" style={{ marginTop: 4 }}>
+                      {user.role}
+                    </span>
+                  </div>
+                  <hr style={{ border: 0, borderTop: '1px solid var(--border)', margin: '4px 0' }} />
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    style={{ justifyContent: 'flex-start' }}
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      setRegenCodes(null);
+                      setRegenError(null);
+                      setRegenOpen(true);
+                    }}
+                  >
+                    <Shield size={14} />
+                    <span>Regenerate Recovery Codes</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    style={{ justifyContent: 'flex-start', color: 'var(--danger)' }}
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      void onLogout();
+                    }}
+                  >
+                    <LogOut size={14} />
+                    <span>Log Out</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </header>
+
+        <main className="main-stage">{children}</main>
+      </div>
+
+      {/* STICKY BOTTOM AUDIO PLAYER */}
+      <footer className="player-bar" aria-label="Audio transport player">
+        <div className="player-meta">
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div className="player-title">
+              {currentTrack ? currentTrack.title : 'No track loaded'}
+            </div>
+            <div className="player-sub">
+              {currentTrack
+                ? `${currentTrack.operation} · ${currentTrack.bpm ? `${currentTrack.bpm} BPM · ` : ''}${currentTrack.engine_id}`
+                : 'Select a track from Create, Studio, or Library to play'}
+            </div>
+          </div>
+          {currentTrack && (
+            <button
+              type="button"
+              className="btn btn-icon btn-ghost"
+              aria-label={currentTrack.is_starred ? 'Unstar track' : 'Star track'}
+              aria-pressed={currentTrack.is_starred}
+              onClick={onToggleStarCurrent}
+            >
+              <Star
+                size={16}
+                fill={currentTrack.is_starred ? 'var(--accent)' : 'none'}
+                color={currentTrack.is_starred ? 'var(--accent)' : 'currentColor'}
+              />
+            </button>
+          )}
+        </div>
+
+        <div className="player-transport">
+          <div className="player-controls">
+            <button
+              type="button"
+              className="btn btn-icon btn-ghost"
+              aria-label="Previous track"
+              disabled={!currentTrack}
+              onClick={onPrevTrack}
+            >
+              <SkipBack size={15} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-icon btn-primary"
+              aria-label={isPlaying ? 'Pause playback' : 'Play track'}
+              disabled={!currentTrack}
+              onClick={onTogglePlay}
+            >
+              {isPlaying ? <Pause size={15} /> : <Play size={15} />}
+            </button>
+            <button
+              type="button"
+              className="btn btn-icon btn-ghost"
+              aria-label="Next track"
+              disabled={!currentTrack}
+              onClick={onNextTrack}
+            >
+              <SkipForward size={15} />
+            </button>
+          </div>
+          <div className="player-scrub-row mono">
+            <span>{formatTimecode(currentTimeSec)}</span>
+            <Slider
+              value={currentTimeSec}
+              min={0}
+              max={Math.max(durationSec, 1)}
+              step={0.1}
+              disabled={!currentTrack}
+              ariaLabel="Playback timeline scrubber"
+              onChange={onSeek}
+            />
+            <span>{formatTimecode(durationSec)}</span>
+          </div>
+        </div>
+
+        <div className="player-right">
+          <Volume2 size={15} style={{ color: 'var(--fg-muted)', flexShrink: 0 }} aria-hidden="true" />
+          <div style={{ width: 84 }}>
+            <Slider
+              value={volume}
+              min={0}
+              max={1}
+              step={0.01}
+              tone="slate"
+              ariaLabel="Master volume"
+              onChange={onVolumeChange}
+            />
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label="Audio output devices"
+            aria-expanded={deviceMenuOpen}
+            onClick={() => setDeviceMenuOpen((prev) => !prev)}
+          >
+            <Headphones size={14} />
+          </button>
+
+          {currentTrack && (
+            <button type="button" className="btn btn-sm btn-slate" onClick={onOpenCurrentInStudio}>
+              Open in Studio
+            </button>
+          )}
+
+          {deviceMenuOpen && (
+            <AudioDeviceMenu
+              selectedOutputId={selectedOutputId}
+              onSelectOutput={onSelectOutputDevice}
+              onClose={() => setDeviceMenuOpen(false)}
+            />
+          )}
+        </div>
+      </footer>
+
+      {/* NATIVE <dialog> FOR DRAIN & SHUT DOWN GPU */}
+      <ConfirmDialog
+        open={shutdownDialogOpen}
+        title="Drain & Shut Down GPU Worker?"
+        confirmLabel="Drain & Shut Down"
+        confirmTone="danger"
+        busy={shutdownBusy}
+        onConfirm={handleConfirmShutdown}
+        onClose={() => setShutdownDialogOpen(false)}
+      >
+        <p style={{ margin: 0, color: 'var(--fg-muted)' }}>
+          The worker will stop claiming new jobs, finish any in-flight upload cleanly, and release its
+          GPU runtime to prevent Compute Unit (CU) burn.
+        </p>
+      </ConfirmDialog>
+
+      {/* NATIVE <dialog> FOR REGENERATE RECOVERY CODES */}
+      <ConfirmDialog
+        open={regenOpen}
+        title="Regenerate MFA Recovery Codes"
+        confirmLabel={regenCodes ? 'Done' : 'Generate New Codes'}
+        cancelLabel="Close"
+        confirmTone="primary"
+        busy={regenBusy}
+        onConfirm={() => {
+          if (regenCodes) {
+            setRegenOpen(false);
+          } else {
+            void handleRegenSubmit();
+          }
+        }}
+        onClose={() => setRegenOpen(false)}
+      >
+        {regenCodes ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <p style={{ margin: 0, fontSize: 13 }}>
+              Save these 10 single-use recovery codes now. Previous unused codes have been invalidated.
+            </p>
+            <div className="recovery-grid">
+              {regenCodes.map((c) => (
+                <div key={c} className="recovery-code">
+                  {c}
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <p style={{ margin: 0, fontSize: 13, color: 'var(--fg-muted)' }}>
+              Enter your password and a current 6-digit authenticator code to issue 10 fresh recovery codes.
+            </p>
+            {regenError && <div className="banner banner-error">{regenError}</div>}
+            <label className="field">
+              <span className="field-label">Current Password</span>
+              <input
+                type="password"
+                className="input"
+                value={regenPassword}
+                onChange={(e) => setRegenPassword(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span className="field-label">6-Digit TOTP Code</span>
+              <input
+                type="text"
+                inputMode="numeric"
+                className="input mono"
+                value={regenTotp}
+                onChange={(e) => setRegenTotp(e.target.value)}
+              />
+            </label>
+          </div>
+        )}
+      </ConfirmDialog>
+    </div>
+  );
+};

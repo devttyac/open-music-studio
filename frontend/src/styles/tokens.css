@@ -1,0 +1,300 @@
+/* Open Music Studio — Locked Style 6 (Modern Studio Craft) OKLCH Design Tokens */
+
+:root {
+  --bg: oklch(0.955 0.006 85);
+  --sidebar-bg: oklch(0.942 0.008 82);
+  --nav-active: oklch(0.898 0.014 82);
+  --sand-tint: oklch(0.942 0.010 82);
+  --surface: oklch(0.995 0.002 85);
+  --surface-2: oklch(0.922 0.008 85);
+  --surface-hover: oklch(0.942 0.007 85);
+  --fg: oklch(0.185 0.008 70);
+  --fg-muted: oklch(0.440 0.011 75);
+  --accent: oklch(0.530 0.185 37);
+  --accent-hover: oklch(0.480 0.180 36);
+  --accent-ink: oklch(0.455 0.172 35);
+  --accent-tint: oklch(0.948 0.026 38);
+  --accent-tint-border: oklch(0.840 0.060 38);
+  --accent-soft: oklch(0.690 0.125 38);
+  --accent-window: oklch(0.530 0.185 37 / 0.13);
+  --accent-2: oklch(0.455 0.095 192);
+  --accent-2-tint: oklch(0.945 0.022 192);
+  --accent-2-border: oklch(0.820 0.045 192);
+  --on-accent: oklch(0.995 0.002 85);
+  --on-accent-2: oklch(0.995 0.002 85);
+  --border: oklch(0.855 0.008 85);
+  --border-control: oklch(0.615 0.012 80);
+  --track-bg: oklch(0.865 0.010 85);
+  --ok: oklch(0.445 0.125 156);
+  --ok-tint: oklch(0.945 0.028 156);
+  --ok-border: oklch(0.815 0.055 156);
+  --ok-dot: oklch(0.585 0.158 156);
+  --warn: oklch(0.485 0.135 66);
+  --warn-tint: oklch(0.952 0.036 78);
+  --warn-border: oklch(0.825 0.065 74);
+  --danger: oklch(0.495 0.175 27);
+  --danger-tint: oklch(0.950 0.028 28);
+  --danger-border: oklch(0.835 0.062 28);
+  --focus-ring: oklch(0.455 0.095 192);
+  --shadow-card: 0 1px 2px oklch(0.20 0.008 75 / 0.04), 0 6px 20px oklch(0.20 0.008 75 / 0.045);
+  --shadow-pill: 0 1px 3px oklch(0.20 0.008 75 / 0.09);
+  --shadow-thumb: 0 1px 3px oklch(0.20 0.008 75 / 0.22);
+  --wave-played: oklch(0.365 0.012 72);
+  --wave-unplayed: oklch(0.755 0.012 82);
+  --wave-axis: oklch(0.825 0.009 84);
+  --brand-hero: oklch(0.530 0.185 37);
+  --brand-dot: oklch(0.455 0.095 192);
+  --backdrop-scrim: oklch(0.14 0.008 75 / 0.48);
+
+  --font-display: 'Neue Haas Grotesk Display Pro', 'Helvetica Neue', 'Avenir Next', ui-sans-serif, sans-serif;
+  --font-body: 'Avenir Next', 'Helvetica Neue', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'SF Mono', 'Menlo', 'IBM Plex Mono', ui-monospace, monospace;
+
+  --radius-card: 14px;
+  --radius-control: 10px;
+  --radius-pill: 9999px;
+  --rail-width: 214px;
+  --topbar-height: 60px;
+  --player-height: 72px;
+
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  --bg: oklch(0.155 0.008 75);
+  --sidebar-bg: oklch(0.138 0.008 75);
+  --nav-active: oklch(0.242 0.012 76);
+  --sand-tint: oklch(0.238 0.011 76);
+  --surface: oklch(0.205 0.009 75);
+  --surface-2: oklch(0.258 0.010 75);
+  --surface-hover: oklch(0.240 0.010 75);
+  --fg: oklch(0.945 0.006 85);
+  --fg-muted: oklch(0.750 0.010 80);
+  --accent: oklch(0.530 0.185 37);
+  --accent-hover: oklch(0.585 0.185 37);
+  --accent-ink: oklch(0.790 0.145 40);
+  --accent-tint: oklch(0.275 0.042 36);
+  --accent-tint-border: oklch(0.390 0.075 36);
+  --accent-soft: oklch(0.690 0.125 38);
+  --accent-window: oklch(0.530 0.185 37 / 0.18);
+  --accent-2: oklch(0.690 0.105 192);
+  --accent-2-tint: oklch(0.265 0.030 192);
+  --accent-2-border: oklch(0.395 0.055 192);
+  --on-accent: oklch(0.995 0.002 85);
+  --on-accent-2: oklch(0.155 0.008 75);
+  --border: oklch(0.310 0.009 78);
+  --border-control: oklch(0.490 0.012 78);
+  --track-bg: oklch(0.330 0.010 78);
+  --ok: oklch(0.765 0.135 156);
+  --ok-tint: oklch(0.255 0.035 156);
+  --ok-border: oklch(0.390 0.068 156);
+  --ok-dot: oklch(0.665 0.158 156);
+  --warn: oklch(0.795 0.125 74);
+  --warn-tint: oklch(0.270 0.038 72);
+  --warn-border: oklch(0.410 0.072 72);
+  --danger: oklch(0.760 0.155 27);
+  --danger-tint: oklch(0.270 0.045 27);
+  --danger-border: oklch(0.420 0.085 27);
+  --focus-ring: oklch(0.690 0.105 192);
+  --shadow-card: 0 1px 2px oklch(0.05 0.005 75 / 0.28), 0 8px 24px oklch(0.05 0.005 75 / 0.34);
+  --shadow-pill: 0 1px 3px oklch(0.05 0.005 75 / 0.45);
+  --shadow-thumb: 0 1px 4px oklch(0.05 0.005 75 / 0.55);
+  --wave-played: oklch(0.780 0.010 82);
+  --wave-unplayed: oklch(0.415 0.012 78);
+  --wave-axis: oklch(0.310 0.009 78);
+  --brand-hero: oklch(0.625 0.180 37);
+  --brand-dot: oklch(0.640 0.082 192);
+  --backdrop-scrim: oklch(0.05 0.005 75 / 0.68);
+
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--fg);
+  overflow-x: clip;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+a {
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ================= NATIVE <dialog> MODAL ================= */
+dialog.oms-dialog {
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  color: var(--fg);
+  box-shadow: var(--shadow-card);
+  max-width: min(520px, calc(100vw - 32px));
+  width: 100%;
+  margin: auto;
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background: var(--backdrop-scrim);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.oms-dialog-body {
+  padding: 22px 24px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.oms-dialog-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.oms-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 14px 24px 18px;
+  border-top: 1px solid var(--border);
+  background: var(--sidebar-bg);
+}
+
+/* ================= NATIVE <input type="range"> SLIDERS ================= */
+/* Separate WebKit and Firefox pseudo-element blocks (never comma-combined) */
+
+input[type='range'].oms-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 22px;
+  background: transparent;
+  cursor: pointer;
+  margin: 0;
+  padding: 0;
+  --slider-fill: var(--accent);
+}
+
+input[type='range'].oms-slider.is-slate {
+  --slider-fill: var(--accent-2);
+}
+
+input[type='range'].oms-slider:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+input[type='range'].oms-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: linear-gradient(
+    to right,
+    var(--slider-fill) 0%,
+    var(--slider-fill) var(--slider-progress, 0%),
+    var(--track-bg) var(--slider-progress, 0%),
+    var(--track-bg) 100%
+  );
+}
+
+input[type='range'].oms-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 9999px;
+  background: var(--surface);
+  border: 2px solid var(--slider-fill);
+  box-shadow: var(--shadow-thumb);
+  transition: transform 120ms ease;
+}
+
+input[type='range'].oms-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.1);
+}
+
+input[type='range'].oms-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: linear-gradient(
+    to right,
+    var(--slider-fill) 0%,
+    var(--slider-fill) var(--slider-progress, 0%),
+    var(--track-bg) var(--slider-progress, 0%),
+    var(--track-bg) 100%
+  );
+}
+
+input[type='range'].oms-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--surface);
+  border: 2px solid var(--slider-fill);
+  box-shadow: var(--shadow-thumb);
+  transition: transform 120ms ease;
+}
+
+input[type='range'].oms-slider:hover::-moz-range-thumb {
+  transform: scale(1.1);
+}
+
+input[type='range'].oms-slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

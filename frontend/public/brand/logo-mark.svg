@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" role="img" aria-label="Open Music Studio">
+  <title>Open Music Studio — Harmonic Monolith</title>
+  <style>
+    .oms-bar { fill: currentColor; }
+    .oms-hero { fill: var(--oms-brand-accent, #C84217); }
+    .oms-dot { fill: var(--oms-brand-slate, #1E6B73); }
+    @media (prefers-color-scheme: dark) {
+      .oms-hero { fill: var(--oms-brand-accent-dark, oklch(0.625 0.180 37)); }
+      .oms-dot { fill: var(--oms-brand-slate-dark, oklch(0.640 0.082 192)); }
+    }
+  </style>
+  <rect class="oms-bar" x="10.25" y="25" width="7.5" height="23" rx="3.2"/>
+  <rect class="oms-hero" x="22.25" y="14" width="7.5" height="34" rx="3.2"/>
+  <rect class="oms-bar" x="34.25" y="29" width="7.5" height="19" rx="3.2"/>
+  <rect class="oms-bar" x="46.25" y="33" width="7.5" height="15" rx="3.2"/>
+  <circle class="oms-dot" cx="50" cy="19.5" r="3.75"/>
+</svg>

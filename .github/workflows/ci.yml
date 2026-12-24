@@ -1,0 +1,183 @@
+name: Open Music Studio CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oms-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-tests:
+    name: Backend Unit, Integration & StruQ PI Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.9"
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install backend dependencies
+        run: python -m pip install --upgrade pip && pip install -e "./backend[dev]"
+
+      - name: Run full backend test suite
+        run: pytest -v backend/tests
+
+      - name: Run negative StruQ & prompt-injection regression tests
+        run: pytest -v backend/tests -k "struq or injection or security or sanitize"
+
+  worker-tests:
+    name: Worker Unit, StruQ PI & Real-Wire FastAPI Integration
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.9"
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install backend and worker test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "./backend[dev]"
+          pip install -e "./worker[dev]"
+
+      - name: Run worker unit & real-wire FastAPI integration tests
+        run: pytest -v worker/tests
+
+      - name: Run worker negative StruQ prompt-injection test
+        run: pytest -v worker/tests/test_worker.py -k "struq"
+
+  frontend-build-test:
+    name: Frontend Typecheck, Vitest & Vite Build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22.14.0
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.14.0"
+
+      - name: Install, typecheck, test, and build frontend
+        working-directory: frontend
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+          npx tsc --noEmit
+          npm test -- --run
+          npm run build
+
+  security-supply-chain:
+    name: Dependency Audit, CycloneDX SBOM, Trivy & Hygiene Scan
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.9"
+
+      - name: Set up Node 22.14.0
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.14.0"
+
+      - name: Audit Python dependencies with pip-audit
+        run: |
+          python -m pip install --upgrade pip
+          pip install pip-audit cyclonedx-bom
+          pip install -e "./backend" -e "./worker"
+          pip-audit --strict --progress-spinner off
+
+      - name: Generate Python CycloneDX SBOM
+        run: |
+          mkdir -p sbom
+          cyclonedx-py environment --of JSON -o sbom/python-sbom.cdx.json
+
+      - name: Audit frontend npm dependencies & generate npm CycloneDX SBOM
+        working-directory: frontend
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+            npm audit --omit=dev --audit-level=high
+            npx --yes @cyclonedx/cyclonedx-npm --output-file ../sbom/frontend-sbom.cdx.json
+          fi
+
+      - name: Upload CycloneDX SBOM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cyclonedx-sbom
+          path: sbom/*.cdx.json
+          if-no-files-found: warn
+
+      - name: Trivy Dockerfile & Compose IaC security scan
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          scan-type: config
+          scan-ref: "."
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+
+      - name: Public repository privacy & secret hygiene scan
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          root = Path(".")
+          assert not (root / ".env").exists(), ".env must never be committed"
+
+          email_re = re.compile(r"[A-Za-z0-9._%+-]+@(?!example\.com\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+          ts_ip_re = re.compile(r"\b100\.(?!64\.0\.0/10\b)(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")
+          secret_re = re.compile(r"(tskey-auth-[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9]{16,})")
+
+          skip_dirs = {".git", "node_modules", ".venv", "__pycache__", "dist", "sbom"}
+          text_exts = {".py", ".ts", ".tsx", ".js", ".json", ".yml", ".yaml", ".md", ".conf", ".toml", ".ipynb", ".example", ".svg", ".css", ".html", ".webmanifest"}
+
+          findings = []
+          for p in root.rglob("*"):
+              if not p.is_file():
+                  continue
+              if any(part in skip_dirs for part in p.parts):
+                  continue
+              if p.name == "Dockerfile" or p.suffix.lower() in text_exts:
+                  text = p.read_text(encoding="utf-8", errors="ignore")
+                  if email_re.findall(text):
+                      findings.append(f"Non-example email in {p}")
+                  if ts_ip_re.findall(text):
+                      findings.append(f"Personal Tailscale IP in {p}")
+                  if secret_re.findall(text):
+                      findings.append(f"Potential secret token in {p}")
+
+          # Validate JSON & notebook syntax
+          for rel in ("worker/colab_worker.ipynb", "frontend/public/brand/manifest.webmanifest", "infra/tailscale/acl-template.json"):
+              json.loads((root / rel).read_text(encoding="utf-8"))
+
+          assert not findings, "\n".join(findings)
+          print("Hygiene & JSON checks passed.")
+          PY

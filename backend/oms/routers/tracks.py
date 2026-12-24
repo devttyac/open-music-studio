@@ -1,0 +1,648 @@
+"""Track library search, detail + lineage, 206 Range audio streaming, spooled stem ZIPs, mix-state, repaint/extend/split."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from typing import Iterator
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import StreamingResponse
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from oms.audio import build_range_audio_response
+from oms.auth import (
+    AuthContext,
+    assert_owned,
+    enforce_job_quotas,
+    get_db,
+    get_sse_broker,
+    get_storage,
+    require_user,
+)
+from oms.models import Job, Track, TrackStem, Workspace, utcnow
+from oms.schemas import (
+    ExtendRequest,
+    JobOut,
+    RepaintRequest,
+    StemMixStatePut,
+    StemSplitRequest,
+    TrackDetailOut,
+    TrackLineageNode,
+    TrackOut,
+    TrackStemOut,
+    TrackUpdate,
+)
+from oms.security import build_struq_envelope, sanitize_untrusted_text
+from oms.sse import SSEBroker
+from oms.storage import StorageManager
+
+router = APIRouter(prefix="/api/tracks", tags=["tracks"])
+
+_VALID_STEMS = frozenset({"vocals", "drums", "bass", "other"})
+
+
+def _escape_like_pattern(raw: str) -> str:
+    return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+async def _build_lineage(db: AsyncSession, track: Track) -> list[TrackLineageNode]:
+    """Collect root-to-descendant lineage graph scoped strictly to `track.owner_user_id`."""
+    root = track
+    visited: set[str] = {track.id}
+    for _ in range(32):
+        if not root.parent_track_id or root.parent_track_id in visited:
+            break
+        parent = await db.get(Track, root.parent_track_id)
+        if parent is None or parent.owner_user_id != track.owner_user_id:
+            break
+        visited.add(parent.id)
+        root = parent
+
+    nodes: list[Track] = [root]
+    seen: set[str] = {root.id}
+    frontier = [root.id]
+    while frontier and len(nodes) < 128:
+        children = (
+            await db.execute(
+                select(Track)
+                .where(
+                    Track.owner_user_id == track.owner_user_id,
+                    Track.parent_track_id.in_(frontier),
+                    Track.status != "deleted",
+                )
+                .order_by(Track.created_at.asc())
+            )
+        ).scalars().all()
+        next_frontier: list[str] = []
+        for child in children:
+            if child.id not in seen:
+                seen.add(child.id)
+                nodes.append(child)
+                next_frontier.append(child.id)
+        frontier = next_frontier
+
+    return [
+        TrackLineageNode(
+            id=n.id,
+            title=n.title,
+            operation=n.operation,
+            status=n.status,
+            parent_track_id=n.parent_track_id,
+            parent_seed_id=n.parent_seed_id,
+            created_at=n.created_at,
+        )
+        for n in nodes
+    ]
+
+
+@router.get("", response_model=list[TrackOut])
+async def list_tracks(
+    workspace_id: str | None = None,
+    q: str | None = Query(default=None, max_length=200),
+    starred: bool | None = None,
+    operation: str | None = None,
+    has_stems: bool | None = None,
+    include_candidates: bool = False,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    sort: str = Query(default="created_desc"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[TrackOut]:
+    stmt = select(Track).where(
+        Track.owner_user_id == ctx.user.id,
+        Track.status != "deleted",
+    )
+    if not include_candidates:
+        stmt = stmt.where(Track.status == "ready")
+    if workspace_id:
+        stmt = stmt.where(Track.workspace_id == workspace_id)
+    if starred is not None:
+        stmt = stmt.where(Track.is_starred.is_(starred))
+    if operation:
+        stmt = stmt.where(Track.operation == operation)
+    if date_from:
+        stmt = stmt.where(Track.created_at >= date_from)
+    if date_to:
+        stmt = stmt.where(Track.created_at <= date_to)
+    if q and q.strip():
+        escaped = _escape_like_pattern(q.strip())
+        pattern = f"%{escaped}%"
+        stmt = stmt.where(
+            or_(
+                Track.title.ilike(pattern, escape="\\"),
+                Track.lyrics.ilike(pattern, escape="\\"),
+                Track.style_prompt.ilike(pattern, escape="\\"),
+            )
+        )
+    if has_stems is not None:
+        stem_track_ids = select(TrackStem.track_id).where(TrackStem.owner_user_id == ctx.user.id)
+        if has_stems:
+            stmt = stmt.where(Track.id.in_(stem_track_ids))
+        else:
+            stmt = stmt.where(Track.id.not_in(stem_track_ids))
+
+    if sort == "created_asc":
+        stmt = stmt.order_by(Track.created_at.asc())
+    elif sort == "title_asc":
+        stmt = stmt.order_by(Track.title.asc())
+    else:
+        stmt = stmt.order_by(Track.created_at.desc())
+
+    stmt = stmt.offset(offset).limit(limit)
+    rows = (await db.execute(stmt)).scalars().all()
+    return [TrackOut.model_validate(r) for r in rows]
+
+
+@router.get("/{track_id}", response_model=TrackDetailOut)
+async def get_track_detail(
+    track_id: str,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> TrackDetailOut:
+    track = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    if track.status == "deleted":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Track not found")
+    stems = (
+        await db.execute(
+            select(TrackStem)
+            .where(TrackStem.track_id == track.id, TrackStem.owner_user_id == ctx.user.id)
+            .order_by(TrackStem.stem_name.asc())
+        )
+    ).scalars().all()
+    lineage = await _build_lineage(db, track)
+    base = TrackOut.model_validate(track).model_dump()
+    return TrackDetailOut(
+        **base,
+        stems=[TrackStemOut.model_validate(s) for s in stems],
+        lineage=lineage,
+    )
+
+
+@router.patch("/{track_id}", response_model=TrackOut)
+async def update_track(
+    track_id: str,
+    payload: TrackUpdate,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> TrackOut:
+    track = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    if track.status == "deleted":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Track not found")
+
+    if payload.title is not None:
+        track.title = sanitize_untrusted_text(payload.title, 160) or track.title
+    if payload.is_starred is not None:
+        track.is_starred = payload.is_starred
+    if payload.workspace_id is not None:
+        assert_owned(await db.get(Workspace, payload.workspace_id), ctx.user, "Workspace")
+        track.workspace_id = payload.workspace_id
+    if payload.notes is not None:
+        track.notes = sanitize_untrusted_text(payload.notes, 4000)
+    if payload.stem_mix_state is not None:
+        track.stem_mix_state_json = payload.stem_mix_state.model_dump()
+
+    track.updated_at = utcnow()
+    await db.commit()
+    await db.refresh(track)
+    return TrackOut.model_validate(track)
+
+
+@router.put("/{track_id}/mix-state", response_model=TrackOut)
+async def put_mix_state(
+    track_id: str,
+    payload: StemMixStatePut,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> TrackOut:
+    track = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    if track.status == "deleted":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Track not found")
+    track.stem_mix_state_json = payload.model_dump()
+    track.updated_at = utcnow()
+    await db.commit()
+    await db.refresh(track)
+    return TrackOut.model_validate(track)
+
+
+@router.delete("/{track_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_track(
+    track_id: str,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageManager = Depends(get_storage),
+) -> None:
+    track = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    stems = (
+        await db.execute(select(TrackStem).where(TrackStem.track_id == track.id))
+    ).scalars().all()
+    for stem in stems:
+        storage.delete_rel_path(stem.storage_rel_path)
+        storage.delete_rel_path(stem.peaks_rel_path)
+        await db.delete(stem)
+    storage.delete_rel_path(track.audio_wav_path)
+    if track.audio_mp3_path:
+        storage.delete_rel_path(track.audio_mp3_path)
+    storage.delete_rel_path(track.peaks_rel_path)
+    track.status = "deleted"
+    track.size_bytes = 0
+    await db.commit()
+
+
+@router.get("/{track_id}/audio")
+async def stream_track_audio(
+    track_id: str,
+    request: Request,
+    format: str = Query(default="wav", pattern="^(wav|mp3)$"),
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageManager = Depends(get_storage),
+) -> Response:
+    track = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    if track.status == "deleted":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Track not found")
+    if format == "mp3" and track.audio_mp3_path:
+        path = storage.resolve_safe(track.audio_mp3_path)
+        return build_range_audio_response(
+            request, path, media_type="audio/mpeg", download_filename=f"{track.title}.mp3"
+        )
+    path = storage.resolve_safe(track.audio_wav_path)
+    return build_range_audio_response(
+        request, path, media_type="audio/wav", download_filename=f"{track.title}.wav"
+    )
+
+
+@router.get("/{track_id}/peaks")
+async def get_track_peaks(
+    track_id: str,
+    response: Response,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageManager = Depends(get_storage),
+) -> dict[str, object]:
+    track = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    if track.status == "deleted":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Track not found")
+    path = storage.resolve_safe(track.peaks_rel_path)
+    if not path.exists():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Waveform peaks not found")
+    response.headers["Cache-Control"] = "private, max-age=86400"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+async def _stream_stem(
+    track_id: str,
+    stem_name: str,
+    request: Request,
+    ctx: AuthContext,
+    db: AsyncSession,
+    storage: StorageManager,
+) -> Response:
+    if stem_name not in _VALID_STEMS:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid stem name")
+    track = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    stem = (
+        await db.execute(
+            select(TrackStem).where(
+                TrackStem.track_id == track.id,
+                TrackStem.owner_user_id == ctx.user.id,
+                TrackStem.stem_name == stem_name,
+            )
+        )
+    ).scalar_one_or_none()
+    if stem is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stem not found")
+    stem.last_accessed_at = utcnow()
+    await db.commit()
+    path = storage.resolve_safe(stem.storage_rel_path)
+    return build_range_audio_response(
+        request, path, media_type="audio/wav", download_filename=f"{track.title}-{stem_name}.wav"
+    )
+
+
+@router.get("/{track_id}/stems/{stem}/audio")
+async def stream_stem_audio(
+    track_id: str,
+    stem: str,
+    request: Request,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageManager = Depends(get_storage),
+) -> Response:
+    return await _stream_stem(track_id, stem, request, ctx, db, storage)
+
+
+def _build_spooled_stem_zip(entries: list[tuple[str, Path]]) -> tempfile.SpooledTemporaryFile[bytes]:
+    spool: tempfile.SpooledTemporaryFile[bytes] = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024)
+    try:
+        with zipfile.ZipFile(spool, mode="w", compression=zipfile.ZIP_STORED) as zf:
+            for arcname, path in entries:
+                zf.write(path, arcname=arcname)
+        spool.seek(0)
+        return spool
+    except Exception:
+        spool.close()
+        raise
+
+
+def _iter_spooled_file(spool: tempfile.SpooledTemporaryFile[bytes], chunk_size: int = 65536) -> Iterator[bytes]:
+    try:
+        while True:
+            chunk = spool.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        spool.close()
+
+
+async def _export_stems_zip(
+    track_id: str,
+    ctx: AuthContext,
+    db: AsyncSession,
+    storage: StorageManager,
+) -> StreamingResponse:
+    track = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    stems = (
+        await db.execute(
+            select(TrackStem)
+            .where(TrackStem.track_id == track.id, TrackStem.owner_user_id == ctx.user.id)
+            .order_by(TrackStem.stem_name.asc())
+        )
+    ).scalars().all()
+    if not stems:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No stems exist for this track")
+
+    entries: list[tuple[str, Path]] = []
+    now = utcnow()
+    for stem in stems:
+        stem.last_accessed_at = now
+        stem_path = storage.resolve_safe(stem.storage_rel_path)
+        if not stem_path.exists():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Stem file missing for {stem.stem_name}",
+            )
+        entries.append((f"{stem.stem_name}.wav", stem_path))
+
+    await db.commit()
+    spool = await asyncio.to_thread(_build_spooled_stem_zip, entries)
+    safe_name = "".join(
+        c if (c.isascii() and (c.isalnum() or c in "._-")) else "_"
+        for c in track.title
+    ).strip(" ._") or "track"
+    return StreamingResponse(
+        _iter_spooled_file(spool),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}-stems.zip"'},
+    )
+
+
+@router.get("/{track_id}/stems.zip")
+async def download_stems_zip(
+    track_id: str,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageManager = Depends(get_storage),
+) -> StreamingResponse:
+    return await _export_stems_zip(track_id, ctx, db, storage)
+
+
+@router.get("/{track_id}/stems/export.zip")
+async def download_stems_zip_alias(
+    track_id: str,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageManager = Depends(get_storage),
+) -> StreamingResponse:
+    return await _export_stems_zip(track_id, ctx, db, storage)
+
+
+@router.get("/{track_id}/stems/{stem}")
+async def stream_stem_audio_alias(
+    track_id: str,
+    stem: str,
+    request: Request,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageManager = Depends(get_storage),
+) -> Response:
+    return await _stream_stem(track_id, stem, request, ctx, db, storage)
+
+
+# ---------------------------------------------------------------------------
+# Studio Actions: Repaint, A/B Commit/Discard, Extend, Stem Split
+# ---------------------------------------------------------------------------
+
+
+@router.post("/{track_id}/repaint", response_model=JobOut, status_code=status.HTTP_202_ACCEPTED)
+async def submit_repaint(
+    track_id: str,
+    body: RepaintRequest,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    sse_broker: SSEBroker = Depends(get_sse_broker),
+) -> JobOut:
+    track = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    if track.status == "deleted":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Track not found")
+    if track.duration_sec > 0 and body.end_sec > track.duration_sec + 0.25:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="end_sec exceeds track duration",
+        )
+
+    await enforce_job_quotas(db, user=ctx.user, quota=ctx.quota, job_types=["repaint"], requested_count=1)
+
+    struq = build_struq_envelope(
+        task="repaint",
+        lyrics=body.lyrics,
+        style_prompt=body.style_prompt,
+        exclude_styles=body.exclude_styles,
+    )
+    # Prompt text is dispatched STRICTLY inside versioned `struq` envelope (`D1-PI-01`).
+    job = Job(
+        owner_user_id=ctx.user.id,
+        workspace_id=track.workspace_id,
+        job_type="repaint",
+        engine_id="ace-step-1.5",
+        status="queued",
+        payload_json={
+            "parent_track_id": track.id,
+            "repainting_start": body.start_sec,
+            "repainting_end": body.end_sec,
+            "seed": body.seed,
+            "title": sanitize_untrusted_text(f"{track.title} (Repaint)", 160),
+            "struq": struq,
+        },
+    )
+    db.add(job)
+    await db.commit()
+    await db.refresh(job)
+    sse_broker.publish(ctx.user.id, "job_update", {"job_id": job.id, "status": job.status})
+    return JobOut.model_validate(job)
+
+
+async def _commit_candidate(track_id: str, ctx: AuthContext, db: AsyncSession) -> TrackOut:
+    candidate = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    if candidate.status != "candidate":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only tracks in 'candidate' status can be committed",
+        )
+    candidate.status = "ready"
+    candidate.updated_at = utcnow()
+    await db.commit()
+    await db.refresh(candidate)
+    return TrackOut.model_validate(candidate)
+
+
+@router.post("/{track_id}/commit-repaint", response_model=TrackOut)
+async def commit_repaint(
+    track_id: str,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> TrackOut:
+    return await _commit_candidate(track_id, ctx, db)
+
+
+@router.post("/{track_id}/commit-candidate", response_model=TrackOut)
+async def commit_candidate_alias(
+    track_id: str,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> TrackOut:
+    return await _commit_candidate(track_id, ctx, db)
+
+
+@router.post("/{track_id}/discard-candidate", response_model=TrackOut)
+async def discard_candidate(
+    track_id: str,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> TrackOut:
+    candidate = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    if candidate.status != "candidate":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only tracks in 'candidate' status can be discarded",
+        )
+    candidate.status = "discarded"
+    candidate.updated_at = utcnow()
+    await db.commit()
+    await db.refresh(candidate)
+    return TrackOut.model_validate(candidate)
+
+
+@router.post("/{track_id}/extend", response_model=JobOut, status_code=status.HTTP_202_ACCEPTED)
+async def submit_extend(
+    track_id: str,
+    body: ExtendRequest,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    sse_broker: SSEBroker = Depends(get_sse_broker),
+) -> JobOut:
+    track = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    if track.status == "deleted":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Track not found")
+    extend_from = body.extend_from_sec if body.extend_from_sec is not None else track.duration_sec
+    if track.duration_sec > 0 and extend_from > track.duration_sec + 0.25:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="extend_from_sec exceeds track duration",
+        )
+
+    await enforce_job_quotas(db, user=ctx.user, quota=ctx.quota, job_types=["extend"], requested_count=1)
+    struq = build_struq_envelope(
+        task="extend",
+        lyrics=body.lyrics,
+        style_prompt=body.style_prompt,
+        exclude_styles=body.exclude_styles,
+    )
+    # Prompt text is dispatched STRICTLY inside versioned `struq` envelope (`D1-PI-01`).
+    job = Job(
+        owner_user_id=ctx.user.id,
+        workspace_id=track.workspace_id,
+        job_type="extend",
+        engine_id="ace-step-1.5",
+        status="queued",
+        payload_json={
+            "parent_track_id": track.id,
+            "extend_from_sec": extend_from,
+            "add_duration_sec": body.duration,
+            "duration": track.duration_sec,
+            "seed": body.seed,
+            "title": sanitize_untrusted_text(f"{track.title} (Extended)", 160),
+            "struq": struq,
+        },
+    )
+    db.add(job)
+    await db.commit()
+    await db.refresh(job)
+    sse_broker.publish(ctx.user.id, "job_update", {"job_id": job.id, "status": job.status})
+    return JobOut.model_validate(job)
+
+
+@router.post("/{track_id}/stems", response_model=JobOut, status_code=status.HTTP_202_ACCEPTED)
+async def submit_stem_split(
+    track_id: str,
+    body: StemSplitRequest = StemSplitRequest(),
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    sse_broker: SSEBroker = Depends(get_sse_broker),
+) -> JobOut:
+    track = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    if track.status == "deleted":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Track not found")
+
+    await enforce_job_quotas(db, user=ctx.user, quota=ctx.quota, job_types=["stem_split"], requested_count=1)
+
+    if not body.force:
+        existing_stems = (
+            await db.execute(select(TrackStem.id).where(TrackStem.track_id == track.id).limit(1))
+        ).scalar_one_or_none()
+        if existing_stems is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Track already has stems; pass force=true to re-split",
+            )
+        active_split = (
+            await db.execute(
+                select(Job)
+                .where(
+                    Job.owner_user_id == ctx.user.id,
+                    Job.job_type == "stem_split",
+                    Job.status.in_(["queued", "claimed", "running"]),
+                )
+            )
+        ).scalars().all()
+        if any((j.payload_json or {}).get("parent_track_id") == track.id for j in active_split):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A stem split job is already active for this track",
+            )
+
+    job = Job(
+        owner_user_id=ctx.user.id,
+        workspace_id=track.workspace_id,
+        job_type="stem_split",
+        engine_id="demucs-htdemucs",
+        status="queued",
+        payload_json={
+            "parent_track_id": track.id,
+            "force": body.force,
+        },
+    )
+    db.add(job)
+    await db.commit()
+    await db.refresh(job)
+    sse_broker.publish(ctx.user.id, "job_update", {"job_id": job.id, "status": job.status})
+    return JobOut.model_validate(job)

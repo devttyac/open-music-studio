@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 44" width="44" height="44" fill="none" role="img" aria-label="Open Music Studio">
+  <title>Open Music Studio</title>
+  <style>
+    .oms-bar { fill: #181614; }
+    .oms-hero { fill: #C84217; }
+    .oms-dot { fill: #1E6B73; }
+    @media (prefers-color-scheme: dark) {
+      .oms-bar { fill: #F5F3EE; }
+      .oms-hero { fill: #DF5A2B; fill: oklch(0.625 0.180 37); }
+      .oms-dot { fill: #5A989D; fill: oklch(0.640 0.082 192); }
+    }
+  </style>
+  <rect class="oms-bar" x="1.75" y="16" width="7.5" height="24" rx="2.8"/>
+  <rect class="oms-hero" x="12.75" y="4" width="7.5" height="36" rx="2.8"/>
+  <rect class="oms-bar" x="23.75" y="20" width="7.5" height="20" rx="2.8"/>
+  <rect class="oms-bar" x="34.75" y="25" width="7.5" height="15" rx="2.8"/>
+  <circle class="oms-dot" cx="38.5" cy="11.5" r="3.9"/>
+</svg>

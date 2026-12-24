@@ -1,0 +1,12 @@
+# Local development override: binds app and private Studio Nginx strictly to host loopback.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+
+services:
+  app:
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  nginx:
+    ports:
+      - "127.0.0.1:8080:8080"

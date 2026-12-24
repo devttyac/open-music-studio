@@ -1,0 +1,36 @@
+# Python virtual environments & bytecode
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage/
+htmlcov/
+
+# Node & frontend builds
+node_modules/
+dist/
+build/
+
+# Persistent application data, media storage & SQLite WAL files
+storage/
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Environment secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# End-to-end test artifacts
+playwright-report/
+test-results/
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
