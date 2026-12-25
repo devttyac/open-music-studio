@@ -78,19 +78,20 @@ Click **Open in Studio** on any track to enter the editing workbench:
 
 ---
 
-## 6. Protecting Google Colab Compute Units (CU)
+## 6. GPU Worker Status, Auto-Wake & Compute Unit (CU) Protection
 
 Check the Top Bar GPU capsule at any time:
+- **Amber Pill (`Waking GPU…`):** When your studio is configured for serverless auto-wake (`SERVERLESS_PROVIDER=colab`, `modal`, or `webhook`), clicking **Generate** or resuming a batch automatically boots a GPU runtime — no manual Colab tab required. Expect a short first-track cold start (~2–4 min on Google Colab; ~15–30 s on Modal); subsequent tracks while warm start right away.
 - **Sage Pill (`GPU Ready`):** Worker is connected and listening for jobs.
 - **Sand Pill (`CU Telemetry`):** Displays GPU type, estimated session CU burn, and idle auto-shutdown countdown (default `15 minutes`).
-- **Vermilion Pill (`Shut Down GPU`):** Click when you finish a session to drain the active job cleanly and instruct Colab to terminate the GPU runtime immediately.
+- **Vermilion Pill (`Shut Down GPU`):** Click when you finish a session to drain the active job cleanly and shut down the worker runtime (on Headless Colab Auto-Wake, admins can also trigger a hard-stop via `?force=true` to release a stalled runtime immediately).
 
 ---
 
 ## 7. Privacy, AI Provenance, Licensing & Responsible Use
 
 - **Intended Deployment Boundary:** Open Music Studio is designed for private personal and invited small-team creative workflows behind a scoped Tailscale tailnet — not as a public multi-tenant service.
-- **Outbound Google Colab Processing Disclosure:** When the GPU worker runs on Google Colab, your job prompts, lyrics, and attached audio seeds/voice clips are transmitted over TLS HTTPS to your operator's active Google Colab VM for inference. Temporary job directories on the Colab VM are deleted immediately after each job (`finally` cleanup) and on runtime teardown. Do not submit confidential or legally restricted voice recordings if your studio uses cloud Colab compute rather than a local GPU.
+- **Outbound Cloud GPU Processing Disclosure (Colab / Modal):** When your studio uses a cloud GPU worker (Google Colab Auto-Wake, manual Colab notebook, or Modal serverless GPU), your job prompts, lyrics, and attached audio seeds/voice clips are transmitted over TLS HTTPS to your operator's active cloud GPU VM for inference. Temporary job directories on the GPU VM are deleted immediately after each job (`finally` cleanup) and on runtime teardown. Do not submit confidential or legally restricted voice recordings if your studio uses cloud GPU compute rather than a local NVIDIA CUDA GPU worker.
 - **Voice-Cloning & Recording Consent:** Upload or record only voices, instruments, and audio recordings that you own or have explicit written consent to process and transform. Do not impersonate real individuals without permission.
 - **Synthetic-Audio Provenance:** Tracks produced by Open Music Studio are AI-generated synthetic audio (`engine_id` and generation metadata are retained in each track's Inspector record). Clearly label or disclose synthetic origin when sharing or publishing outputs.
 - **Upstream Open-Source Model Licenses:** Audio synthesis and stem separation rely on third-party open-source models — **ACE-Step 1.5** (with its bundled **Qwen 5Hz-LM** planner) and **Demucs (`htdemucs`)** (see `docs/SBOM-ML-BOM.md`). Review each upstream model's license and model card terms before commercial distribution of generated audio.

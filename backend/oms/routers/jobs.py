@@ -314,11 +314,13 @@ async def events_stream_alias(
 async def request_gpu_shutdown(
     request: Request,
     worker_id: str | None = None,
+    force: bool = False,
     ctx: AuthContext = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
     sse_broker: SSEBroker = Depends(get_sse_broker),
+    wake_coordinator: ServerlessWakeCoordinator = Depends(get_wake_coordinator),
 ) -> dict[str, object]:
-    """Admin-only Top Bar Shut Down GPU trigger (`D3-01`): marks online worker(s) as draining."""
+    """Admin-only Top Bar Shut Down GPU trigger (`D3-01`): drains online worker(s) and optionally hard-stops serverless runtime."""
     stmt = select(WorkerHeartbeat)
     if worker_id:
         stmt = stmt.where(WorkerHeartbeat.worker_id == worker_id)
@@ -332,6 +334,31 @@ async def request_gpu_shutdown(
             w.status = "draining"
             updated_ids.append(w.worker_id)
 
+    await db.commit()
+
+    cfg = getattr(request.app.state, "settings", None)
+    colab_wid = getattr(cfg, "colab_worker_id", "colab-auto-1")
+    targets_colab = (worker_id is None) or (worker_id == colab_wid)
+    serverless_stop: dict[str, object] | None = None
+    if targets_colab and (
+        force or (not updated_ids and wake_coordinator.adapter.provider_name == "colab")
+    ):
+        stop_result = await wake_coordinator.force_stop(emit_sse=not bool(updated_ids))
+        serverless_stop = {
+            "triggered": stop_result.triggered,
+            "status": stop_result.status,
+            "provider": stop_result.provider,
+            "detail": stop_result.detail,
+        }
+
+    metadata: dict[str, object] = {
+        "workers_draining": updated_ids,
+        "severity": "high_privilege",
+        "force": force,
+    }
+    if serverless_stop is not None:
+        metadata["serverless_stop"] = serverless_stop
+
     await append_audit_event(
         db,
         action="worker.shutdown_requested",
@@ -340,10 +367,26 @@ async def request_gpu_shutdown(
         target_id=",".join(updated_ids) if updated_ids else (worker_id or "all"),
         ip_address=get_client_ip(request),
         correlation_id=get_correlation_id(request),
-        metadata={"workers_draining": updated_ids, "severity": "high_privilege"},
+        metadata=metadata,
     )
-    sse_broker.publish_global("worker_status", {"status": "draining", "workers": updated_ids})
-    return {"status": "draining", "workers": updated_ids}
+    if updated_ids and not (serverless_stop and serverless_stop["triggered"] and force):
+        sse_broker.publish_global("worker_status", {"status": "draining", "workers": updated_ids})
+    elif updated_ids and serverless_stop and serverless_stop["triggered"] and force:
+        sse_broker.publish_global("worker_status", {"status": "offline", "reason": "force_stopped"})
+
+    resp_status = "draining"
+    if serverless_stop is not None:
+        if serverless_stop["triggered"] and (force or not updated_ids):
+            resp_status = "stopped"
+        elif not updated_ids:
+            resp_status = "failed" if serverless_stop["status"] == "failed" else "offline"
+    elif not updated_ids:
+        resp_status = "offline"
+
+    resp: dict[str, object] = {"status": resp_status, "workers": updated_ids}
+    if serverless_stop is not None:
+        resp["serverless_stop"] = serverless_stop
+    return resp
 
 
 @router.post("/api/worker-control/wake", status_code=status.HTTP_202_ACCEPTED)

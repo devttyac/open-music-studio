@@ -53,12 +53,17 @@ from oms.schemas import (
     RetentionPolicyUpdate,
 )
 from oms.security import hash_password, sanitize_untrusted_text, validate_password_policy
+from oms.serverless import ServerlessWakeCoordinator
 from oms.sse import SSEBroker
 from oms.storage import StorageManager
 
 logger = logging.getLogger("oms.admin")
 
 router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)])
+
+
+def get_wake_coordinator(request: Request) -> ServerlessWakeCoordinator:
+    return request.app.state.wake_coordinator
 
 
 def _serialize_user(user: User, quota: UsageQuota) -> dict[str, Any]:
@@ -592,9 +597,11 @@ async def housekeeping_execute(
 async def admin_worker_shutdown(
     request: Request,
     worker_id: str | None = None,
+    force: bool = False,
     ctx: AuthContext = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
     sse_broker: SSEBroker = Depends(get_sse_broker),
+    wake_coordinator: ServerlessWakeCoordinator = Depends(get_wake_coordinator),
 ) -> dict[str, Any]:
     stmt = select(WorkerHeartbeat)
     if worker_id:
@@ -609,15 +616,60 @@ async def admin_worker_shutdown(
             w.status = "draining"
             draining.append(w.worker_id)
 
+    await db.commit()
+
+    cfg = getattr(request.app.state, "settings", None)
+    colab_wid = getattr(cfg, "colab_worker_id", "colab-auto-1")
+    targets_colab = (worker_id is None) or (worker_id == colab_wid)
+    serverless_stop: dict[str, Any] | None = None
+    if targets_colab and (
+        force or (not draining and wake_coordinator.adapter.provider_name == "colab")
+    ):
+        stop_result = await wake_coordinator.force_stop(emit_sse=not bool(draining))
+        serverless_stop = {
+            "triggered": stop_result.triggered,
+            "status": stop_result.status,
+            "provider": stop_result.provider,
+            "detail": stop_result.detail,
+        }
+
+    metadata: dict[str, Any] = {
+        "workers_draining": draining,
+        "severity": "high_privilege",
+        "force": force,
+    }
+    if serverless_stop is not None:
+        metadata["serverless_stop"] = serverless_stop
+
+    target_id = ",".join(draining) if draining else (worker_id or "all")
+    _emit_high_privilege_log(
+        "admin.worker_shutdown_requested", ctx.user.id, target_id, get_correlation_id(request)
+    )
     await append_audit_event(
         db,
         action="admin.worker_shutdown_requested",
         actor_user_id=ctx.user.id,
         target_type="worker",
-        target_id=",".join(draining) if draining else (worker_id or "all"),
+        target_id=target_id,
         ip_address=get_client_ip(request),
         correlation_id=get_correlation_id(request),
-        metadata={"workers_draining": draining},
+        metadata=metadata,
     )
-    sse_broker.publish_global("worker_status", {"status": "draining", "workers": draining})
-    return {"status": "draining", "workers": draining}
+    if draining and not (serverless_stop and serverless_stop["triggered"] and force):
+        sse_broker.publish_global("worker_status", {"status": "draining", "workers": draining})
+    elif draining and serverless_stop and serverless_stop["triggered"] and force:
+        sse_broker.publish_global("worker_status", {"status": "offline", "reason": "force_stopped"})
+
+    resp_status = "draining"
+    if serverless_stop is not None:
+        if serverless_stop["triggered"] and (force or not draining):
+            resp_status = "stopped"
+        elif not draining:
+            resp_status = "failed" if serverless_stop["status"] == "failed" else "offline"
+    elif not draining:
+        resp_status = "offline"
+
+    resp: dict[str, Any] = {"status": resp_status, "workers": draining}
+    if serverless_stop is not None:
+        resp["serverless_stop"] = serverless_stop
+    return resp

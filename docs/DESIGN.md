@@ -125,7 +125,10 @@ Locked production assets:
 |  | - ./data/oms.db (SQLite WAL; or external Postgres) | - Fair Scheduler  |  |
 |  | - ./storage/{seeds,tracks,stems,peaks,tmp}/        | - ffmpeg pipeline |  |
 |  +----------------------------------------------------+ - Lease Reaper    |  |
-|                                                       | - Housekeeping    |  |
+|  | Persistent Bind Mounts:                            | - Housekeeping    |  |
+|  | - ./data/oms.db (SQLite WAL; or external Postgres) | - Wake Coordinator|  |
+|  | - ./storage/{seeds,tracks,stems,peaks,tmp}/        |   (none / colab / |  |
+|  +----------------------------------------------------+    modal / hook)  |  |
 |                                                       +-------------------+  |
 +-------------------------------------------------------------------^----------+
                                                                     |
@@ -136,13 +139,17 @@ Locked production assets:
                                   PUT  /api/worker/jobs/{id}/art... |
                                                                     |
 +------------------------------------------------------------------------------+
-|  Google Colab Ultra Runtime (Stateless On-Demand GPU — L4 24GB / A100)       |
-|  - worker/colab_worker.py (thin HTTP client + EngineAdapter registry)        |
+|  Stateless GPU Worker (4 Interchangeable Modes)                              |
+|  1) Headless Colab Auto-Wake (`SERVERLESS_PROVIDER=colab`): VPS provisions   |
+|     & deletes runtime via `colaboratory.googleapis.com/v1beta`, uploads      |
+|     bundled `/app/worker/oms_worker.py`, optional single-file Drive archive. |
+|  2) Manual Colab Notebook (`worker/colab_worker.ipynb`)                      |
+|  3) Local NVIDIA CUDA GPU (`oms_worker.py --engine gpu`, local SSD cache)    |
+|  4) Serverless Modal / Webhook (`worker/modal_worker.py`, Volumes + HMAC)    |
 |  - Pinned ACE-Step 1.5 (text2music / cover / repaint / extend)               |
 |  - Pinned Demucs (htdemucs 4-stem separation)                                |
-|  - Google Drive mount: /content/drive/MyDrive/oms-model-cache (weights only) |
-|  - CU Guard: idle >= DEFAULT_IDLE_SHUTDOWN_MINUTES OR shutdown command       |
-|              -> google.colab.runtime.unassign()                              |
+|  - CU Guard: idle >= DEFAULT_IDLE_SHUTDOWN_MINUTES OR shutdown/force-stop    |
+|              -> google.colab.runtime.unassign() / DELETE /v1beta/runtimes/*  |
 +------------------------------------------------------------------------------+
 ```
 
@@ -227,7 +234,7 @@ All browser state-mutating endpoints (`POST`, `PUT`, `PATCH`, `DELETE`) require 
 | `POST /api/batches/{id}/{pause\|resume\|cancel-remaining}` | Control remaining queued jobs in a batch without disturbing completed tracks. |
 | `GET /api/stats/me` / `GET /api/stats/global` | User usage & CU/disk metrics (`/global` requires `admin` and includes `p50`/`p95` latencies). |
 | `GET /api/wiki` / `GET /api/wiki/{slug}` | Serves sanitized Markdown/HTML for `user-guide`, `ops-deployment`, `security-and-mfa`. |
-| `POST /api/worker-control/shutdown` | Authenticated studio user (or admin policy) requests graceful **Drain & Shut Down GPU** (`FR-09`). |
+| `POST /api/worker-control/shutdown` | Admin-only (`require_admin`) graceful **Drain & Shut Down GPU** trigger (`FR-09`); optional `?force=true` hard-stops Headless Colab (`DELETE /v1beta/runtimes/{id}`). |
 | `GET/POST/PATCH /api/admin/users/*` | Admin user lifecycle, disable (revokes sessions), MFA reset, quota & feature flag updates. |
 | `GET /api/admin/audit` / `GET /api/admin/audit/export` / `POST /api/admin/audit/verify` | Filtered audit log query, JSONL/CSV export, and full hash-chain integrity check. |
 | `GET/PUT /api/admin/retention-policies` | Configure scheduled housekeeping retention windows. |
@@ -460,6 +467,6 @@ Per Development Discipline (`DP-CLAIM`), this register tracks verified upstream 
 | `CLAIM-01` | Upstream repository, Python package layout, and immutable commit pin for **ACE-Step 1.5**: `https://github.com/ACE-Music/ACE-Step-1.5` pinned to verified 40-char commit SHA `2e59c9d00d62c86ddb3d3b779203a20663f001f7` (`AceStepHandler` in `acestep.handler`, `LLMHandler` in `acestep.llm_inference`, `generate_music` / `GenerationParams` / `GenerationConfig` in `acestep.inference`). | `VERIFIED PIN / RUNTIME SMOKE PENDING` | Colab rebuild drift prevented by fail-closed `^[0-9a-f]{40}$` commit SHA enforcement in `worker/colab_worker.ipynb`. | Commit SHA `2e59c9d00d62c86ddb3d3b779203a20663f001f7` locked in `.env.example`, `worker/colab_worker.ipynb`, and `docs/SBOM-ML-BOM.md`; confirm clean Colab L4 install and record weight SHA-256 manifest in `L5-COLAB-01`. | **COMMIT PINNED / LIVE L4 INSTALL SMOKE PENDING** |
 | `CLAIM-02` | Python inference signature for ACE-Step 1.5 (`2e59c9d00d62c86ddb3d3b779203a20663f001f7`): `generate_music(dit_handler=..., llm_handler=..., params=GenerationParams(...), config=GenerationConfig(...), save_dir=...)` returning `result.success` and `result.audios`, supporting `text2music`, `cover`, `repaint`, and `extend` with strictly StruQ-framed prompts (`payload["struq"]`). Exact VRAM fit and latency on Colab **L4 24 GB** remains to be measured on live GPU. | `PARTIALLY VERIFIED` (signature & StruQ wiring verified; L4 24 GB VRAM/runtime pending live run) | Live L4 24 GB VRAM fragmentation or minor param mismatch could cause inference error or OOM. | Upstream signature wired in `AceStep15Engine` with fail-closed StruQ framing (`worker/tests/test_worker.py`). Execute bounded L4 24 GB smoke test across all 4 task types during `L5-COLAB-02`. | **SIGNATURE VERIFIED / L4 SMOKE TEST PENDING** |
 | `CLAIM-03` | `demucs==4.0.1` (`htdemucs`) 4-stem separation uses `demucs.pretrained.get_model("htdemucs")` and `demucs.apply.apply_model(model, wav, split=True, segment=10, device=device)` with sequential VRAM cleanup (`torch.cuda.empty_cache()`) between ACE-Step 1.5 and Demucs. Exact co-installed PyTorch/`torchaudio` wheel compatibility on Colab Ultra remains to be confirmed on live runtime. | `PARTIALLY VERIFIED` (Demucs API & `4.0.1` pin verified; Colab co-install resolution pending live run) | Pip dependency clash or CUDA memory fragmentation when alternating ACE-Step 1.5 and Demucs on L4 24 GB. | `DemucsEngine` implements `get_model("htdemucs")` + `apply_model(..., split=True, segment=10, device=device)` with explicit CUDA cache teardown and bare 4-stem multipart uploads. Confirm co-install in `L5-COLAB-01` & `L5-COLAB-03`. | **API & VERSION PINNED / LIVE L4 SMOKE TEST PENDING** |
-| `CLAIM-04` | `google.colab.runtime.unassign()` remains the supported programmatic method for releasing a Google Colab Ultra GPU runtime immediately after idle timeout or manual drain. | `UNVERIFIED ASSUMPTION` | Idle worker fails to terminate runtime, causing unintended CU burn. | Confirm current Google Colab Python runtime module API in a live Colab Ultra session during Checkpoint 4 smoke test and add a logged fallback warning if unavailable outside Colab. | **OPEN (Verify pre-Checkpoint 4)** |
+| `CLAIM-04` | `google.colab.runtime.unassign()` (in-runtime) and `DELETE /v1beta/runtimes/{id}` (`colaboratory.googleapis.com/v1beta`, VPS hard-stop) release a Google Colab GPU runtime on idle timeout, manual drain, or admin `?force=true`. | `PARTIALLY VERIFIED` (REST schema verified via official discovery doc; live unassign/delete pending smoke run) | Idle or hung worker fails to terminate runtime, causing unintended CU burn. | Confirm both in-runtime `unassign()` and API `DELETE /v1beta/runtimes/{id}` in a live Colab session during `L5-COLAB-04`. | **SCHEMA VERIFIED / LIVE TEST PENDING** |
 | `CLAIM-05` | Safari macOS/iPadOS `MediaRecorder` supports `audio/mp4` and Web Audio API synchronized 4-stem playback achieves `< 20 ms` drift using scheduled `AudioBufferSourceNode.start()`. | `INFERENCE` (standard Web API behavior, untested in this codebase) | Safari mic recording or stem sync fails for Apple-ecosystem users. | Execute automated Playwright WebKit E2E tests (`TESTING.md` L4) + manual macOS Safari mic/playback check. | **OPEN (Checkpoint 3/4 Test Gate)** |
 | `CLAIM-06` | Colab Ultra estimated CU burn defaults (`CU_RATE_L4_PER_HOUR=3.0`, `CU_RATE_A100_PER_HOUR=11.0`) represent realistic baseline estimates. | `ESTIMATE` (Google varies Colab CU rates dynamically by region/demand) | UI CU meter diverges slightly from Google Colab billing ledger. | Expose `CU_RATE_*` as operator-tunable `.env` variables and label UI telemetry clearly as **"Estimated CU"**. | **ACCEPTED AS CONFIGURABLE ESTIMATE** |

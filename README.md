@@ -8,13 +8,13 @@
 
 # Open Music Studio
 
-Self-hosted AI music studio pairing a private multi-user control plane with an on-demand GPU worker for creation, editing, and stem mixing.
+Self-hosted AI music studio giving creators local-disk audio ownership across private multi-user editing, stem mixing, and on-demand GPU workers.
 
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg?style=flat-square)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/devttyac/open-music-studio/ci.yml?branch=main&style=flat-square&label=CI)](.github/workflows/ci.yml)
 [![Open in Colab](https://img.shields.io/badge/Open%20in-Colab-orange.svg?style=flat-square&logo=googlecolab&logoColor=white)](https://colab.research.google.com/github/devttyac/open-music-studio/blob/main/worker/colab_worker.ipynb)
 
-[Quick Start](#quick-start) · [Architecture](#architecture) · [Roadmap](#roadmap) · [Security](SECURITY.md)
+[Quick Start](#quick-start) · [GPU Workers](#gpu-worker-modes) · [Architecture](#architecture) · [Roadmap](#roadmap) · [Security](SECURITY.md)
 
 <br>
 
@@ -28,125 +28,131 @@ Self-hosted AI music studio pairing a private multi-user control plane with an o
 
 ## Why Open Music Studio?
 
-Creators who want prompt-to-song generation, section editing, and multitrack mixing usually trade ownership for recurring SaaS subscriptions, cloud media lock-in, and mandatory external LLM API keys. Open Music Studio replaces that model with local-disk audio ownership, a bundled song planner requiring zero third-party LLM keys, and disposable GPU compute you shut down the moment a session finishes.
+Cloud music generators lock finished tracks behind subscriptions and require third-party LLM keys. Open Music Studio stores audio and lineage on your own disk, plans songs locally with Qwen 5Hz-LM, and runs disposable GPU compute only while you create.
 
 ## Highlights
 
 <table>
   <tr>
-    <td width="50%"><strong>Create &amp; Edit</strong><br>Compose in Simple or Custom mode with ACE-Step 1.5, plus covers, extend, and Replace Section A/B auditioning.</td>
+    <td width="50%"><strong>Create &amp; Edit</strong><br>Compose in Simple or Custom mode with ACE-Step 1.5, covers, extend, and Replace Section A/B auditioning.</td>
     <td width="50%"><strong>4-Stem Web Audio Mixer</strong><br>Split tracks via Demucs htdemucs into 4 stems with mute, solo, volume sliders, and WAV or ZIP export.</td>
   </tr>
   <tr>
-    <td width="50%"><strong>Zero Runaway GPU Bills</strong><br>Idle auto-shutdown, hard Compute Unit and wall-clock caps, and transient retry recovery protect Colab runtimes.</td>
-    <td width="50%"><strong>Private Multi-User Security</strong><br>Scoped Tailscale sidecar isolation, mandatory TOTP MFA, and a tamper-evident audit chain protect studio users.</td>
+    <td width="50%"><strong>Interchangeable GPU Backends</strong><br>Switch between Headless Colab Auto-Wake, manual notebook, local CUDA, or Modal/webhook scale-to-zero workers.</td>
+    <td width="50%"><strong>Private Multi-User Control</strong><br>Scoped Tailscale access, mandatory TOTP MFA, quotas, and a hash-chained audit log protect shared studios.</td>
   </tr>
 </table>
 
 > [!IMPORTANT]
-> **Trust Boundary:** The Studio web interface and user APIs remain strictly private over your scoped Tailscale network. The public HTTPS listener exposes only `/api/worker/*` for bearer-authenticated outbound GPU worker traffic; all other public paths return HTTP `404`.
+> **Trust Boundary:** The Studio UI and user APIs remain private inside your scoped Tailscale network. The public HTTPS listener forwards only bearer-authenticated `/api/worker/*` traffic; every other public path returns HTTP `404`.
+
+## GPU Worker Modes
+
+All four workers use the same outbound HTTPS bearer protocol without changing UI code or schemas:
+
+| Mode | Provider | Best For | Idle / Cold Start | Guide |
+| --- | --- | --- | --- | --- |
+| **Headless Colab Auto-Wake** | `colab` | Colab Pro / Ultra, zero manual tabs | Auto-boots &amp; deletes (~2–4 min) | [§5a](docs/wiki/ops-deployment.md#5a-headless-google-colab-auto-wake-serverless_providercolab--recommended-for-colab-pro--ultra) |
+| **Manual Colab Notebook** | `none` | Interactive L4/A100 (`colab_worker.ipynb`) | 15 min idle; 25.0 CU / 4 h caps | [§5b](docs/wiki/ops-deployment.md#5b-manual-google-colab-notebook-workercolab_workeripynb) |
+| **Local NVIDIA CUDA GPU** | `none` | Linux or WSL2 (12–16 GB min, 24 GB ideal) | Always-on (`0`); local SSD cache | [§5c](docs/wiki/ops-deployment.md#5c-running-the-model-locally-without-google-colab) |
+| **Modal / Custom Webhook** | `modal\|webhook` | Scale-to-zero cloud (`modal_worker.py`) | Scales to zero when idle | [§5d](docs/wiki/ops-deployment.md#5d-serverless-0-idle-gpu-worker-modal--custom-webhook) |
 
 ## Quick Start
 
-Deploy the always-on control plane on a Linux VPS with Docker Compose v2, TLS certificates, and encrypted disk storage for `./data` and `./storage`.
+Deploy on a Linux VPS with Docker Compose v2, TLS certs, and encrypted `./data` and `./storage` volumes.
 
-1. **Configure environment secrets and TLS certificates:**
+1. **Configure secrets and TLS:**
 
    ```bash
    cp .env.example .env && chmod 600 .env
    ```
 
-   Populate `SESSION_SECRET`, `MFA_ENCRYPTION_KEY`, `WORKER_BEARER_TOKEN`, `METRICS_BEARER_TOKEN`, `BOOTSTRAP_ADMIN_EMAIL`, `PUBLIC_WORKER_DOMAIN`, `TS_AUTHKEY`, and `TRUSTED_PROXIES` in `.env`, then place `fullchain.pem` and `privkey.pem` inside `./infra/nginx/certs/`.
+   Set `SESSION_SECRET`, `MFA_ENCRYPTION_KEY`, `WORKER_BEARER_TOKEN`, `METRICS_BEARER_TOKEN`, `BOOTSTRAP_ADMIN_EMAIL`, `PUBLIC_WORKER_DOMAIN`, `TS_AUTHKEY`, `TRUSTED_PROXIES`, and optional `SERVERLESS_PROVIDER`; add `fullchain.pem` and `privkey.pem` in `./infra/nginx/certs/`.
 
-2. **Start the control plane and bind Tailscale Serve:**
+2. **Start and bind Tailscale Serve:**
 
    ```bash
    docker compose --profile tailscale up -d --build
    docker compose exec tailscale tailscale serve --bg http://nginx:8080
    ```
 
-   For direct **Dockge** installs without building from source, pull the prebuilt multi-arch image (`ghcr.io/devttyac/open-music-studio:latest`) following [docs/wiki/ops-deployment.md](docs/wiki/ops-deployment.md).
+   For **Dockge / GHCR** (`linux/amd64,linux/arm64`), use `docker-compose.ghcr.yml` with immutable `OMS_IMAGE_DIGEST=<64-hex-sha256-digest>` (`@sha256:...`). Mutable tags like `:latest` are rejected.
 
-3. **Run database migrations and bootstrap the admin account:**
+3. **Migrate and bootstrap admin:**
 
    ```bash
    docker compose exec app alembic -c /app/backend/alembic.ini upgrade head
    docker compose exec app python -m oms.cli bootstrap-admin
    ```
 
-**Expected result:** Open your private Tailscale HTTPS URL, sign in with the bootstrapped administrator credentials, and complete mandatory TOTP MFA enrollment. Confirm both `/healthz` and `/readyz` return healthy status responses from inside the private network.
-
-**Running the GPU Worker:** Open [worker/colab_worker.ipynb](worker/colab_worker.ipynb) in Google Colab (L4 or A100), set `OMS_WORKER_URL` and `OMS_WORKER_TOKEN` via Colab Secrets, and run Cells 1–4 until the top-bar status pill turns online. To run on your own NVIDIA CUDA GPU (12–16 GB VRAM minimum recommended) instead of Colab, follow the local worker instructions in [docs/wiki/ops-deployment.md](docs/wiki/ops-deployment.md).
+**Expected result:** Sign in over Tailscale HTTPS, enroll TOTP MFA, verify `/healthz` and `/readyz`, and start a [GPU worker mode](#gpu-worker-modes).
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  accDescr: Private tailnet users reach the Studio through a scoped Tailscale sidecar and dual-listener Nginx proxy. The FastAPI control plane persists audio and SQLite or PostgreSQL metadata on local disk while stateless Colab or local CUDA GPU workers connect outbound over HTTPS.
-  Users["Private Tailnet Studio Users"] --> TS["Scoped Tailscale Sidecar"]
-  TS --> Nginx["Dual-Listener Nginx"]
-  Nginx -->|"Private listener"| API["FastAPI Control Plane"]
-  API --> Store["Local Disk + SQLite / PG"]
-  Worker["GPU Worker (Colab / CUDA)"] -->|"Outbound HTTPS /api/worker/*"| Nginx
-  Nginx -->|"Public TLS listener only"| API
+  accTitle: Open Music Studio control-plane and GPU worker architecture
+  accDescr: Private tailnet users pass through a scoped Tailscale sidecar and dual-listener Nginx proxy into the FastAPI control plane, which persists media and SQLite or PostgreSQL state, coordinates wakes through ServerlessWakeCoordinator, and serves four interchangeable outbound-HTTPS GPU worker modes.
+  Users["Private Tailnet Users"] --> TS["Tailscale Sidecar (TCP 443)"]
+  TS --> Nginx["Dual-Listener Nginx (:8080 / :8443)"]
+  Nginx -->|"Private :8080 (UI, API, /metrics)"| App["FastAPI Control Plane (UID 1000)"]
+  App --> Store["./storage + SQLite WAL / PostgreSQL"]
+  App --> Wake["ServerlessWakeCoordinator"]
+  Wake -.->|"Colab API v1beta"| W1["Headless Colab Auto-Wake"]
+  Wake -.->|"HMAC-SHA256 Webhook"| W4["Modal / Custom Webhook"]
+  W1 -->|"HTTPS /api/worker/*"| Nginx
+  W2["Manual Colab Notebook"] -->|"HTTPS /api/worker/*"| Nginx
+  W3["Local CUDA GPU"] -->|"HTTPS /api/worker/*"| Nginx
+  W4 -->|"HTTPS /api/worker/*"| Nginx
+  Nginx -->|"Public :8443 only"| App
 ```
 
-The FastAPI backend enforces fair round-robin job claiming, automatic lease recovery for dropped workers, StruQ delimiter framing around prompts passed to the built-in Qwen 5Hz-LM planner, and UUID-based atomic writes across `./storage`. On the worker side, ACE-Step 1.5 and Demucs unload sequentially so both engines share one GPU, with weights cached on ephemeral SSD or an isolated Drive folder. SQLite WAL runs by default with optional PostgreSQL via `DATABASE_URL`. Retention cleanup executes on demand through Admin dry-run previews and token-confirmed deletion rather than an automatic background cron loop.
+The FastAPI container runs read-only as UID `1000`, bundles `/app/worker/`, and schedules jobs fairly with lease recovery and StruQ prompt framing. Retention cleanup requires a dry-run preview and one-time confirmation token.
+
+<details>
+<summary>Worker Configuration &amp; Safeguards</summary>
+
+- **Headless Colab (`backend/oms/colab_adapter.py`):** `colaboratory.googleapis.com/v1beta`, deterministic `COLAB_RUNTIME_ID` (default `oms-worker`), strict HTTPS proxy allowlist (`.prod.googleusercontent.com`, `.prod.r.colab.dev`, `.colab.research.google.com`, `.colab.google.com`), DNS pinning, no-redirect WSS, `/app/worker/` uploads, `0600` ephemeral env unlinked on boot, separate `drive.readonly` token + `COLAB_EXPECTED_MANIFEST_SHA256`, graceful drain, and `?force=true` hard-stop (`DELETE /v1beta/runtimes/{id}`).
+- **Manual Colab (`worker/colab_worker.ipynb`):** Colab Secrets, `15 min` idle, `25.0 CU` / `4 h` caps, `runtime.unassign()`.
+- **Local CUDA (`worker/oms_worker.py --engine gpu`):** Hash-locked `requirements-gpu.txt` (Py 3.12) / `requirements-gpu-py313.txt` (Py 3.13), `OMS_LOCAL_CACHE_DIR`, auto-shutdown `0`.
+- **Modal / Webhook (`backend/oms/serverless.py`, `worker/modal_worker.py`):** HMAC-SHA256 + nonce contract, isolated `oms-wake-secrets` vs `oms-worker-secrets`, read-only Volumes.
+- **L5 GPU status:** L1–L4 suites cover protocol contracts; `TESTING.md` L5 Colab smoke items remain unchecked until post-deploy track generation.
+
+</details>
 
 <details>
 <summary>Testing &amp; Verification</summary>
 
-Run the backend, worker, and frontend suites separately before submitting a pull request. Continuous integration in [.github/workflows/ci.yml](.github/workflows/ci.yml) also runs `pip-audit`, `npm audit`, CycloneDX SBOM generation, and Trivy configuration scans.
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `pip-audit`, `npm audit`, CycloneDX SBOM, and Trivy scans.
 
 ```bash
-# Backend unit, integration, and StruQ prompt-injection tests
 pytest -v backend/tests
-
-# Worker protocol, retry resilience, and StruQ tests
 pytest -v worker/tests
-
-# Frontend typecheck, unit tests, production build, and Playwright E2E
-cd frontend
-npx tsc --noEmit
-npm test -- --run
-npm run build
-npm run test:e2e
+cd frontend && npx tsc --noEmit && npm test -- --run && npm run build && npm run test:e2e
 ```
 
 </details>
 
-<details>
-<summary>Documentation &amp; Operations</summary>
+## Documentation
 
-- [User Guide](docs/wiki/user-guide.md) — Creation modes, audio seeds, section editing, 4-stem mixer, and batch queues.
-- [Operations &amp; Deployment Guide](docs/wiki/ops-deployment.md) — Docker Compose, Dockge/GHCR, Tailscale Funnel fallback, local CUDA worker, backups, and user data erasure.
-- [Security &amp; MFA Guide](docs/wiki/security-and-mfa.md) — TOTP enrollment, recovery codes, MFA key rotation, and audit chain verification.
-- [Product Requirements (PRD)](docs/PRD.md) — Functional and non-functional requirements baseline.
-- [System Design](docs/DESIGN.md) — Architecture, data model, and brand system.
-- [SBOM &amp; ML-BOM](docs/SBOM-ML-BOM.md) — Pinned model revisions, container base images, CycloneDX SBOMs, and SHA-256 weight verification.
-- [Testing Guide](TESTING.md) — Automated verification layers and Chromium/WebKit E2E coverage.
-
-</details>
+- [User Guide](docs/wiki/user-guide.md) · [Operations &amp; Deployment (§5a–§5d)](docs/wiki/ops-deployment.md) · [Security &amp; MFA](docs/wiki/security-and-mfa.md)
+- [PRD](docs/PRD.md) · [System Design](docs/DESIGN.md) · [SBOM &amp; ML-BOM](docs/SBOM-ML-BOM.md) · [Testing Guide](TESTING.md)
 
 ## Roadmap
 
-The items below are **planned / not yet implemented** in the current release:
+**Shipped:** Headless Colab Auto-Wake (`SERVERLESS_PROVIDER=colab`) and Modal/webhook serverless adapters (`SERVERLESS_PROVIDER=modal|webhook`).
 
-- **Phase 2 — Serverless `$0`-idle GPU worker:** Add Modal and RunPod Serverless worker adapters to remove persistent idle GPU spend.
-- **Phase 2 — Vocal Tune:** Add real-time Web Audio pitch correction paired with offline quality rendering.
-- **Phase 2 — Actions:** Add a context-aware `/` command palette, Audio-to-MIDI conversion, and clip reverse.
-- **Phase 3 — Extensibility:** Add an optional external LLM prompt enhancer hook, YuE2-3B and Apple Silicon MLX adapters, and LoRA voice profiles.
+**Planned:**
+
+- **Phase 2:** Dedicated RunPod-native adapter, Vocal Tune, `/` command palette, Audio-to-MIDI, and clip reverse.
+- **Phase 3:** Optional external LLM prompt enhancer, YuE2-3B and Apple Silicon MLX adapters, and LoRA voice profiles.
 
 ## Contributing
 
-Pull requests and bug reports are welcome. Run the backend, worker, and frontend checks under **Testing & Verification** above before submitting changes, and avoid committing `.env` files, personal IPs, hostnames, emails, or real credentials.
+Open a pull request after running the checks under **Testing &amp; Verification**. Exclude `.env` files, real credentials, emails, and private IPs.
 
-## Security
+## Security &amp; License
 
-Review [SECURITY.md](SECURITY.md) for supported versions, scope boundaries, and private vulnerability reporting instructions. Submit synthetic test vectors only; never include live credentials, tokens, or private infrastructure details.
-
-## License
-
-Released under the [Apache License 2.0](LICENSE). Upstream machine learning models—including ACE-Step 1.5, the bundled Qwen 5Hz-LM planner, and Demucs—carry separate licenses; review [docs/SBOM-ML-BOM.md](docs/SBOM-ML-BOM.md) before commercial redistribution.
+Report vulnerabilities privately via [SECURITY.md](SECURITY.md) using synthetic vectors only. Licensed under [Apache License 2.0](LICENSE); upstream ML models (ACE-Step 1.5, Qwen 5Hz-LM, Demucs `htdemucs`) carry separate licenses — see [docs/SBOM-ML-BOM.md](docs/SBOM-ML-BOM.md).
 
 <!-- readme-craft:style=product-gallery palette=warm-vermilion-stone layout=centered-gallery diagram=mermaid-flowchart -->

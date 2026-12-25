@@ -69,7 +69,7 @@ export const WikiView: React.FC = () => {
         <div>
           <h1 className="page-title">Help &amp; Ops Wiki</h1>
           <p className="page-subtitle">
-            Built-in User Guide, Deployment &amp; Colab Worker Operations, and Security / MFA documentation.
+            Built-in User Guide, Deployment &amp; GPU Worker Operations, and Security / MFA documentation.
           </p>
         </div>
 
