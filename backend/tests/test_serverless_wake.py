@@ -62,12 +62,17 @@ def test_validate_serverless_wake_url_blocks_ssrf_and_insecure_urls() -> None:
 
 
 def test_build_pinned_request_target_handles_dns_ipv4_ipv6_and_idn() -> None:
+    from anyio._core._sockets import idna2008_resolve
+
     target, host_hdr, ext = _build_pinned_request_target(
         "https://demo--oms-wake.modal.run:8443/wake", "93.184.216.34"
     )
     assert target == "https://93.184.216.34:8443/wake"
     assert host_hdr == "demo--oms-wake.modal.run:8443"
-    assert ext == {"sni_hostname": b"demo--oms-wake.modal.run"}
+    assert ext == {"sni_hostname": "demo--oms-wake.modal.run"}
+    assert isinstance(ext["sni_hostname"], str)
+    # Regression guard: real anyio TLS calls idna2008_resolve(sni_hostname), which crashes on bytes.
+    assert idna2008_resolve(ext["sni_hostname"]) == b"demo--oms-wake.modal.run"
 
     target_v4, host_v4, ext_v4 = _build_pinned_request_target(
         "https://93.184.216.34:443/wake", "93.184.216.34"
@@ -89,7 +94,8 @@ def test_build_pinned_request_target_handles_dns_ipv4_ipv6_and_idn() -> None:
     )
     assert target_idn == "https://93.184.216.34/wake"
     assert host_idn == "xn--bcher-kva.example"
-    assert ext_idn == {"sni_hostname": b"xn--bcher-kva.example"}
+    assert ext_idn == {"sni_hostname": "xn--bcher-kva.example"}
+    assert idna2008_resolve(ext_idn["sni_hostname"]) == b"xn--bcher-kva.example"
 
 
 def test_resolve_and_verify_public_host_pins_public_and_blocks_private(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -282,22 +288,25 @@ async def test_coordinator_backoff_race_safety_and_success_reset(app) -> None:
         failure_backoff_seconds=10.0,
     )
     events: list[str] = []
+    event_payloads: list[dict] = []
     published_orig = sse.publish_global
 
     def capture_global(event_type: str, data: dict) -> None:
         if event_type == "worker_status":
             events.append(data.get("status", ""))
+            event_payloads.append(dict(data))
         published_orig(event_type, data)
 
     sse.publish_global = capture_global  # type: ignore[method-assign]
 
     async with app.state.session_factory() as db:
-        # First failure engages 10s backoff and emits waking -> offline
+        # First failure engages 10s backoff and emits waking -> wake_failed (without raw operator detail)
         failed = await coord.maybe_wake(db, reason="job_enqueued", job_count=1)
         assert failed.triggered is False
         assert failed.status == "failed"
         assert coord._consecutive_failures == 1
-        assert events == ["waking", "offline"]
+        assert events == ["waking", "wake_failed"]
+        assert "detail" not in event_payloads[-1]
         assert calls == 1
 
         # Immediate retry inside backoff is coalesced
