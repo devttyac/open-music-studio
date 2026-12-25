@@ -10,11 +10,13 @@ from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse, JSONResponse
+from sqlalchemy import func, or_, select
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from oms.config import Settings
 from oms.db import create_engine_and_sessionmaker
 from oms.housekeeping import ensure_default_retention_policies
+from oms.models import BatchJob, Job
 from oms.observability import (
     MetricsCollector,
     ObservabilityMiddleware,
@@ -72,15 +74,41 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return response
 
 
+async def _run_lease_reaper_once(app: FastAPI) -> int:
+    async with app.state.session_factory() as db:
+        reaped = await app.state.scheduler.reap_expired_leases(db, app.state.sse_broker)
+        if reaped:
+            await db.commit()
+            logger.info("reaped_expired_leases", extra={"job_id": f"count={reaped}"})
+        if app.state.wake_coordinator.enabled:
+            queued_count = int(
+                (
+                    await db.execute(
+                        select(func.count(Job.id))
+                        .outerjoin(BatchJob, Job.batch_job_id == BatchJob.id)
+                        .where(
+                            Job.status == "queued",
+                            or_(
+                                Job.batch_job_id.is_(None),
+                                BatchJob.status.notin_(("paused", "cancelled", "partial_failed")),
+                            ),
+                        )
+                    )
+                ).scalar_one()
+            )
+            if queued_count > 0:
+                await app.state.wake_coordinator.maybe_wake_from_reaper(
+                    db,
+                    job_count=queued_count,
+                )
+        return reaped
+
+
 async def _lease_reaper_loop(app: FastAPI, interval_seconds: float = 15.0) -> None:
     while True:
         await asyncio.sleep(interval_seconds)
         try:
-            async with app.state.session_factory() as db:
-                reaped = await app.state.scheduler.reap_expired_leases(db, app.state.sse_broker)
-                if reaped:
-                    await db.commit()
-                    logger.info("reaped_expired_leases", extra={"job_id": f"count={reaped}"})
+            await _run_lease_reaper_once(app)
         except asyncio.CancelledError:
             raise
         except Exception:

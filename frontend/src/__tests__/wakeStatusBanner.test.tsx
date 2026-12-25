@@ -65,6 +65,7 @@ function renderShell(
   worker: WorkerTelemetry | null,
   user: UserProfileOut = baseUser,
   onDismiss?: () => void,
+  onWakeGpu?: () => Promise<void>,
 ) {
   return render(
     <AppShell
@@ -78,6 +79,7 @@ function renderShell(
       worker={worker}
       onDismissWakeError={onDismiss}
       sseConnected={true}
+      onWakeGpu={onWakeGpu}
       onShutdownGpu={vi.fn(async () => undefined)}
       themePref="dark"
       resolvedTheme="dark"
@@ -131,10 +133,38 @@ describe('AppShell GPU wake status banners', () => {
       'Check open-music-studio-app server logs',
     );
   });
+
+  it('shows Wake GPU button only to admins when GPU is offline or wake_failed', async () => {
+    const onWake = vi.fn(async () => undefined);
+
+    // Non-admin offline: hidden
+    const { unmount: u1 } = renderShell(makeWorker('offline'), baseUser, undefined, onWake);
+    expect(screen.queryByTestId('wake-gpu-btn')).toBeNull();
+    u1();
+
+    // Admin online / busy / waking: hidden
+    for (const status of ['online', 'busy', 'waking'] as const) {
+      const { unmount } = renderShell(makeWorker(status), adminUser, undefined, onWake);
+      expect(screen.queryByTestId('wake-gpu-btn')).toBeNull();
+      unmount();
+    }
+
+    // Admin offline: visible and invokes onWakeGpu
+    const { unmount: u2 } = renderShell(makeWorker('offline'), adminUser, undefined, onWake);
+    const btn = screen.getByTestId('wake-gpu-btn');
+    fireEvent.click(btn);
+    await waitFor(() => expect(onWake).toHaveBeenCalledTimes(1));
+    u2();
+
+    // Admin wake_failed: visible for retry
+    renderShell(makeWorker('wake_failed'), adminUser, undefined, onWake);
+    expect(screen.getByTestId('wake-gpu-btn')).toBeTruthy();
+  });
 });
 
 let capturedWorkerStatusHandler: ((payload: unknown) => void) | null = null;
 const mockStatsMe = vi.fn();
+const mockWorkerWake = vi.fn();
 
 vi.mock('../api/client', async () => {
   const actual = await vi.importActual<typeof import('../api/client')>('../api/client');
@@ -155,6 +185,7 @@ vi.mock('../api/client', async () => {
       jobs: { ...actual.api.jobs, list: vi.fn(async () => []) },
       seeds: { ...actual.api.seeds, list: vi.fn(async () => []) },
       stats: { ...actual.api.stats, me: () => mockStatsMe() },
+      workerControl: { ...actual.api.workerControl, wake: () => mockWorkerWake() },
     },
   };
 });
@@ -164,6 +195,113 @@ describe('App stateful GPU wake lifecycle', () => {
     capturedWorkerStatusHandler = null;
     mockStatsMe.mockReset();
     mockStatsMe.mockResolvedValue({ workers: [] });
+    mockWorkerWake.mockReset();
+    mockWorkerWake.mockResolvedValue({
+      triggered: true,
+      status: 'dispatched',
+      provider: 'colab',
+      detail: '',
+    });
+  });
+
+  it('triggers POST /api/worker-control/wake when admin clicks Wake GPU', async () => {
+    const { App } = await import('../App');
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId('wake-gpu-btn')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('wake-gpu-btn'));
+    await waitFor(() => expect(mockWorkerWake).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByTestId('gpu-waking-banner')).toBeTruthy());
+    expect(screen.queryByTestId('wake-gpu-btn')).toBeNull();
+  });
+
+  it('guards Wake GPU against double clicks while request is pending', async () => {
+    let resolveWake: (() => void) | null = null;
+    const onWake = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveWake = resolve;
+        }),
+    );
+    renderShell(makeWorker('offline'), adminUser, undefined, onWake);
+    const btn = screen.getByTestId('wake-gpu-btn') as HTMLButtonElement;
+    fireEvent.click(btn);
+    fireEvent.click(btn);
+    expect(onWake).toHaveBeenCalledTimes(1);
+    expect(btn.disabled).toBe(true);
+    expect(btn.textContent).toContain('Waking…');
+    act(() => {
+      resolveWake?.();
+    });
+    await waitFor(() => expect(btn.disabled).toBe(false));
+  });
+
+  it('handles already_online, coalesced, disabled, failed, and rejected wake responses', async () => {
+    const { App } = await import('../App');
+
+    // coalesced -> waking banner
+    mockWorkerWake.mockResolvedValueOnce({
+      triggered: false,
+      status: 'coalesced',
+      provider: 'colab',
+      detail: '',
+    });
+    const r1 = render(<App />);
+    await waitFor(() => expect(screen.getByTestId('wake-gpu-btn')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('wake-gpu-btn'));
+    await waitFor(() => expect(screen.getByTestId('gpu-waking-banner')).toBeTruthy());
+    r1.unmount();
+
+    // already_online -> refreshes telemetry to Online
+    mockStatsMe.mockResolvedValue({ workers: [] });
+    mockWorkerWake.mockResolvedValueOnce({
+      triggered: false,
+      status: 'already_online',
+      provider: 'colab',
+      detail: '',
+    });
+    const r2 = render(<App />);
+    const wakeBtn2 = await screen.findByTestId('wake-gpu-btn');
+    mockStatsMe.mockResolvedValueOnce({ workers: [makeWorker('online')] });
+    fireEvent.click(wakeBtn2);
+    await waitFor(() => expect(screen.getByTestId('gpu-status-pill').textContent).toContain('Online'));
+    r2.unmount();
+
+    // disabled -> stays offline with toast, never stuck in waking
+    mockStatsMe.mockResolvedValue({ workers: [] });
+    mockWorkerWake.mockResolvedValueOnce({
+      triggered: false,
+      status: 'disabled',
+      provider: 'none',
+      detail: '',
+    });
+    const r3 = render(<App />);
+    await waitFor(() => expect(screen.getByTestId('wake-gpu-btn')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('wake-gpu-btn'));
+    await waitFor(() => expect(screen.getByText(/auto-wake is disabled/i)).toBeTruthy());
+    expect(screen.queryByTestId('gpu-waking-banner')).toBeNull();
+    r3.unmount();
+
+    // failed -> wake_failed banner
+    mockWorkerWake.mockResolvedValueOnce({
+      triggered: false,
+      status: 'failed',
+      provider: 'colab',
+      detail: 'colab_operation_error_9',
+    });
+    const r4 = render(<App />);
+    await waitFor(() => expect(screen.getByTestId('wake-gpu-btn')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('wake-gpu-btn'));
+    await waitFor(() => expect(screen.getByTestId('gpu-wake-failed-banner')).toBeTruthy());
+    expect(screen.getByTestId('gpu-wake-failed-banner').textContent).not.toContain('colab_operation_error_9');
+    r4.unmount();
+
+    // rejected promise -> wake_failed banner
+    mockWorkerWake.mockRejectedValueOnce(new Error('network_down'));
+    const r5 = render(<App />);
+    await waitFor(() => expect(screen.getByTestId('wake-gpu-btn')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('wake-gpu-btn'));
+    await waitFor(() => expect(screen.getByTestId('gpu-wake-failed-banner')).toBeTruthy());
+    r5.unmount();
   });
 
   it('transitions waking -> wake_failed -> preserved across offline poll -> dismiss -> online', async () => {

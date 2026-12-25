@@ -363,7 +363,15 @@ export const ActionPalette: React.FC<ActionPaletteProps> = ({
             gap: 8,
           }}
         >
-          <span>
+          <span
+            title={activeTrack?.title}
+            style={{
+              minWidth: 0,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
             {activeTrack ? (
               <>
                 Target track: <strong>{activeTrack.title}</strong>
@@ -372,7 +380,7 @@ export const ActionPalette: React.FC<ActionPaletteProps> = ({
               'No track selected — track actions are disabled'
             )}
           </span>
-          <span className="mono">↑↓ · Enter · Esc</span>
+          <span className="mono" style={{ flexShrink: 0 }}>↑↓ · Enter · Esc</span>
         </div>
 
         <div

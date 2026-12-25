@@ -569,6 +569,12 @@ export const api = {
   },
 
   workerControl: {
+    wake(): Promise<{ triggered: boolean; status: string; provider: string; detail: string }> {
+      return apiRequest<{ triggered: boolean; status: string; provider: string; detail: string }>(
+        '/api/worker-control/wake',
+        { method: 'POST' },
+      );
+    },
     shutdown(workerId?: string): Promise<{ status: string; workers: string[] }> {
       return apiRequest<{ status: string; workers: string[] }>(
         `/api/worker-control/shutdown${buildQuery({ worker_id: workerId })}`,

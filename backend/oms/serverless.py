@@ -20,7 +20,7 @@ from typing import Any, Literal
 from urllib.parse import quote, urlparse, urlunparse
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from oms.config import Settings
@@ -405,6 +405,7 @@ class ServerlessWakeCoordinator:
         offline_threshold_seconds: int = 45,
         failure_backoff_seconds: float = 5.0,
         resume_cooldown_seconds: int = 120,
+        reaper_max_consecutive_wakes: int = 3,
     ) -> None:
         self.adapter = adapter
         self.sse_broker = sse_broker
@@ -412,6 +413,7 @@ class ServerlessWakeCoordinator:
         self.offline_threshold_seconds = max(5, int(offline_threshold_seconds))
         self.failure_backoff_seconds = max(0.0, float(failure_backoff_seconds))
         self.resume_cooldown_seconds = max(0, int(resume_cooldown_seconds))
+        self.reaper_max_consecutive_wakes = max(1, int(reaper_max_consecutive_wakes))
         self._lock = asyncio.Lock()
         self._reservation_seq: int = 0
         self._active_reservation_id: int | None = None
@@ -421,6 +423,9 @@ class ServerlessWakeCoordinator:
         self._last_wake_monotonic: float | None = None
         self._retry_after_monotonic: float | None = None
         self._consecutive_failures: int = 0
+        self._reaper_paused_by_admin: bool = False
+        self._reaper_consecutive_wakes: int = 0
+        self._reaper_next_allowed_monotonic: float | None = None
         self._user_wake_monotonic: dict[str, float] = {}
         self._pending_tasks: set[asyncio.Task[Any]] = set()
 
@@ -433,6 +438,20 @@ class ServerlessWakeCoordinator:
         rows = (
             await db.execute(
                 select(WorkerHeartbeat).where(WorkerHeartbeat.status.in_(("online", "busy")))
+            )
+        ).scalars().all()
+        return any(_as_utc(row.last_seen_at) >= cutoff for row in rows)
+
+    async def has_draining_worker(self, db: AsyncSession) -> bool:
+        cutoff = utcnow() - timedelta(seconds=self.offline_threshold_seconds)
+        rows = (
+            await db.execute(
+                select(WorkerHeartbeat).where(
+                    or_(
+                        WorkerHeartbeat.status == "draining",
+                        WorkerHeartbeat.shutdown_requested_at.is_not(None),
+                    )
+                )
             )
         ).scalars().all()
         return any(_as_utc(row.last_seen_at) >= cutoff for row in rows)
@@ -535,6 +554,11 @@ class ServerlessWakeCoordinator:
         job_count: int = 1,
         force: bool = False,
     ) -> WakeResult:
+        if force:
+            async with self._lock:
+                self._reaper_paused_by_admin = False
+                self._reaper_consecutive_wakes = 0
+                self._reaper_next_allowed_monotonic = None
         skip_status, res_id, epoch = await self._reserve_wake(db, force=force)
         if skip_status is not None:
             return WakeResult(
@@ -594,11 +618,12 @@ class ServerlessWakeCoordinator:
                 if result.status == "failed":
                     released = await self._release_cooldown_on_failure(res_id, epoch)
                     safe_detail = _sanitize_error_code(result.detail, "wake_failed")
+                    safe_provider = _sanitize_error_code(result.provider, "unknown")
                     logger.warning(
                         "serverless_wake_background_failed_status: %s (provider=%s)",
                         safe_detail,
-                        _sanitize_error_code(result.provider, "unknown"),
-                        extra={"detail": safe_detail, "provider": result.provider},
+                        safe_provider,
+                        extra={"detail": safe_detail, "provider": safe_provider},
                     )
                     if released:
                         self._emit_status("wake_failed", "wake_failed", 0)
@@ -621,10 +646,71 @@ class ServerlessWakeCoordinator:
             provider=self.adapter.provider_name,
         )
 
+    async def maybe_wake_from_reaper(
+        self,
+        db: AsyncSession,
+        *,
+        job_count: int,
+    ) -> WakeResult:
+        """Self-healing reaper wake with admin drain suppression, sticky pause, and circuit breaker."""
+        if not self.adapter.enabled:
+            return WakeResult(False, "disabled", self.adapter.provider_name)
+        if await self.has_draining_worker(db):
+            return WakeResult(
+                False,
+                "coalesced",
+                self.adapter.provider_name,
+                detail="worker_draining",
+            )
+        if await self.has_active_worker(db):
+            async with self._lock:
+                self._reaper_paused_by_admin = False
+                self._reaper_consecutive_wakes = 0
+                self._reaper_next_allowed_monotonic = None
+            return WakeResult(False, "already_online", self.adapter.provider_name)
+        async with self._lock:
+            if self._reaper_paused_by_admin:
+                return WakeResult(
+                    False,
+                    "coalesced",
+                    self.adapter.provider_name,
+                    detail="admin_paused",
+                )
+            if self._reaper_consecutive_wakes >= self.reaper_max_consecutive_wakes:
+                return WakeResult(
+                    False,
+                    "coalesced",
+                    self.adapter.provider_name,
+                    detail="reaper_circuit_open",
+                )
+            now_mono = time.monotonic()
+            if (
+                self._reaper_next_allowed_monotonic is not None
+                and now_mono < self._reaper_next_allowed_monotonic
+            ):
+                return WakeResult(
+                    False,
+                    "coalesced",
+                    self.adapter.provider_name,
+                    detail="reaper_backoff",
+                )
+        result = await self.maybe_wake_background(
+            db,
+            reason="queued_jobs_reaper",
+            job_count=job_count,
+        )
+        if result.triggered:
+            async with self._lock:
+                self._reaper_consecutive_wakes += 1
+                backoff = float(self.cooldown_seconds) * (2 ** min(self._reaper_consecutive_wakes, 4))
+                self._reaper_next_allowed_monotonic = time.monotonic() + backoff
+        return result
+
     async def force_stop(self, *, hold_seconds: float = 15.0, emit_sse: bool = True) -> WakeResult:
         """Cancel pending wake tasks, advance stop epoch, invoke adapter.stop(), and hold non-admin re-wakes."""
         async with self._lock:
             self._stop_epoch += 1
+            self._reaper_paused_by_admin = True
             tasks = list(self._pending_tasks)
             self._pending_tasks.clear()
             self._active_reservation_id = None

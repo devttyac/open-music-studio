@@ -582,7 +582,7 @@ async def _default_ws_launcher(ws_url: str, proxy_token: str, code: str) -> None
         proxy=None,
         host=pinned_ip,
         server_hostname=host,
-        open_timeout=15.0,
+        open_timeout=30.0,
         close_timeout=5.0,
         max_size=1024 * 1024,
     ) as ws:

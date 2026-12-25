@@ -1168,20 +1168,24 @@ class DemucsEngine(AudioEngine):
 
         self.load()
         try:
+            import numpy as np  # type: ignore[import-not-found]
+            import soundfile as sf  # type: ignore[import-not-found]
             import torch  # type: ignore[import-not-found]
             import torchaudio  # type: ignore[import-not-found]
             from demucs.apply import apply_model  # type: ignore[import-not-found]
         except ImportError as exc:
             raise EngineExecutionError(
                 "DEMUCS_DEPS_MISSING",
-                "PyTorch / torchaudio / demucs are required for GPU stem separation.",
+                "PyTorch / torchaudio / soundfile / numpy / demucs are required for GPU stem separation.",
             ) from exc
 
         run_device = self.device if (self.device == "cuda" and torch.cuda.is_available()) else "cpu"
         output_dir.mkdir(parents=True, exist_ok=True)
         started = time.perf_counter()
         try:
-            wav, sr = torchaudio.load(str(input_path))
+            # Use soundfile directly so torchaudio 2.10+ does not require torchcodec/libtorchcodec_image.so.
+            raw_audio, sr = sf.read(str(input_path), dtype="float32", always_2d=True)
+            wav = torch.from_numpy(np.ascontiguousarray(raw_audio.T))
             if wav.shape[0] == 1:
                 wav = wav.repeat(2, 1)
             elif wav.shape[0] > 2:
@@ -1214,7 +1218,12 @@ class DemucsEngine(AudioEngine):
                 if stem_name not in STEM_NAMES:
                     continue
                 dest = output_dir / f"{stem_name}.wav"
-                torchaudio.save(str(dest), sources[idx], sr, encoding="PCM_S", bits_per_sample=16)
+                stem_tensor = sources[idx].detach().cpu().to(dtype=torch.float32)
+                nan_to_num = getattr(torch, "nan_to_num", None)
+                if callable(nan_to_num):
+                    stem_tensor = nan_to_num(stem_tensor, nan=0.0, posinf=1.0, neginf=-1.0)
+                stem_tensor = stem_tensor.clamp(-1.0, 1.0)
+                sf.write(str(dest), stem_tensor.numpy().T, int(sr), subtype="PCM_16", format="WAV")
                 stem_paths[stem_name] = dest
         finally:
             self.unload()

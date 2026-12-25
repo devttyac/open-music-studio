@@ -51,6 +51,7 @@ export interface AppShellProps {
   worker: WorkerTelemetry | null;
   onDismissWakeError?: () => void;
   sseConnected: boolean;
+  onWakeGpu?: () => Promise<void>;
   onShutdownGpu: () => Promise<void>;
   themePref: ThemePreference;
   resolvedTheme: ResolvedTheme;
@@ -87,6 +88,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   worker,
   onDismissWakeError,
   sseConnected,
+  onWakeGpu,
   onShutdownGpu,
   themePref,
   resolvedTheme,
@@ -117,6 +119,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [deviceMenuOpen, setDeviceMenuOpen] = useState(false);
   const [shutdownDialogOpen, setShutdownDialogOpen] = useState(false);
   const [shutdownBusy, setShutdownBusy] = useState(false);
+  const [wakeBusy, setWakeBusy] = useState(false);
 
   // Recovery code regeneration modal state
   const [regenOpen, setRegenOpen] = useState(false);
@@ -181,6 +184,16 @@ export const AppShell: React.FC<AppShellProps> = ({
     await onCreateWorkspace(newWsName.trim());
     setNewWsName('');
     setCreatingWs(false);
+  };
+
+  const handleWakeClick = async () => {
+    if (!onWakeGpu || wakeBusy) return;
+    setWakeBusy(true);
+    try {
+      await onWakeGpu();
+    } finally {
+      setWakeBusy(false);
+    }
   };
 
   const handleConfirmShutdown = async () => {
@@ -353,6 +366,21 @@ export const AppShell: React.FC<AppShellProps> = ({
               <span className="status-dot" aria-hidden="true" />
               <span>{gpuPillLabel}</span>
             </div>
+
+            {user.role === 'admin' &&
+              onWakeGpu &&
+              (workerStatus === 'offline' || workerStatus === 'wake_failed') && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  data-testid="wake-gpu-btn"
+                  disabled={wakeBusy}
+                  onClick={() => void handleWakeClick()}
+                >
+                  <Power size={13} />
+                  <span>{wakeBusy ? 'Waking…' : 'Wake GPU'}</span>
+                </button>
+              )}
 
             {user.role === 'admin' && (
               <button
