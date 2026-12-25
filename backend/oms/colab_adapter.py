@@ -7,6 +7,7 @@ import base64
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -632,6 +633,7 @@ class ColabWakeAdapter(ServerlessWakeAdapter):
         allow_insecure_localhost: bool = False,
         timeout_seconds: float = 20.0,
         operation_wait_seconds: float = 90.0,
+        precondition_retry_delay_seconds: float = 12.0,
         transport: httpx.AsyncBaseTransport | None = None,
         ws_launcher: WsLauncher | None = None,
     ) -> None:
@@ -688,6 +690,10 @@ class ColabWakeAdapter(ServerlessWakeAdapter):
         self.worker_files_dir = worker_files_dir or (Path(__file__).resolve().parents[2] / "worker")
         self._timeout_seconds = timeout_seconds
         self._operation_wait_seconds = operation_wait_seconds
+        delay = float(precondition_retry_delay_seconds)
+        if not math.isfinite(delay) or delay < 0.0 or delay > 60.0:
+            raise ValueError("precondition_retry_delay_seconds must be finite and between 0 and 60.")
+        self._precondition_retry_delay_seconds = delay
         self._transport = transport
         self._ws_launcher = ws_launcher or _default_ws_launcher
 
@@ -814,29 +820,41 @@ class ColabWakeAdapter(ServerlessWakeAdapter):
         auth_headers = {"Authorization": f"Bearer {access_token}"}
         runtime = await self._fetch_runtime(client, auth_headers)
         if runtime is None:
-            request_id = str(uuid.uuid4())
-            async with client.stream(
-                "POST",
-                f"{COLAB_API_BASE}/runtimes",
-                headers=auth_headers,
-                params={"runtimeId": self.runtime_id, "requestId": request_id},
-                json={
-                    "runtimeSpec": {
-                        "variant": "VARIANT_GPU",
-                        "accelerator": self.gpu_type,
-                        "shape": self.runtime_shape,
-                    }
-                },
-                timeout=self._timeout_seconds,
-            ) as resp:
-                if resp.status_code not in (200, 201, 202):
-                    raise _ColabErrorCode(f"colab_create_runtime_http_{resp.status_code}")
-                op = await self._read_json_capped(resp)
-            op_result = await self._wait_for_operation(client, auth_headers, op)
-            if op_result.get("_already_exists") or not op_result.get("connectionInfo"):
-                runtime = await self._fetch_runtime(client, auth_headers)
-            else:
-                runtime = op_result
+            for attempt in range(2):
+                request_id = str(uuid.uuid4())
+                async with client.stream(
+                    "POST",
+                    f"{COLAB_API_BASE}/runtimes",
+                    headers=auth_headers,
+                    params={"runtimeId": self.runtime_id, "requestId": request_id},
+                    json={
+                        "runtimeSpec": {
+                            "variant": "VARIANT_GPU",
+                            "accelerator": self.gpu_type,
+                            "shape": self.runtime_shape,
+                        }
+                    },
+                    timeout=self._timeout_seconds,
+                ) as resp:
+                    if resp.status_code not in (200, 201, 202):
+                        raise _ColabErrorCode(f"colab_create_runtime_http_{resp.status_code}")
+                    op = await self._read_json_capped(resp)
+                try:
+                    op_result = await self._wait_for_operation(client, auth_headers, op)
+                except _ColabErrorCode as exc:
+                    if attempt == 0 and str(exc) == "colab_operation_error_9":
+                        if self._precondition_retry_delay_seconds > 0:
+                            await asyncio.sleep(self._precondition_retry_delay_seconds)
+                        runtime = await self._fetch_runtime(client, auth_headers)
+                        if runtime is not None:
+                            break
+                        continue
+                    raise
+                if op_result.get("_already_exists") or not op_result.get("connectionInfo"):
+                    runtime = await self._fetch_runtime(client, auth_headers)
+                else:
+                    runtime = op_result
+                break
         if not runtime or not isinstance(runtime.get("connectionInfo"), dict):
             raise _ColabErrorCode("colab_missing_connection_info")
         conn_info = runtime["connectionInfo"]

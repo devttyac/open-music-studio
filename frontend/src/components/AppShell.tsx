@@ -505,6 +505,7 @@ export const AppShell: React.FC<AppShellProps> = ({
               data-testid="gpu-wake-failed-banner"
               style={{
                 display: 'flex',
+                flexWrap: 'wrap',
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 gap: 12,
@@ -520,20 +521,34 @@ export const AppShell: React.FC<AppShellProps> = ({
               <span>
                 <strong>Cloud GPU auto-wake failed.</strong>{' '}
                 {user.role === 'admin'
-                  ? 'Check open-music-studio-app server logs or Colab OAuth settings, then try submitting again.'
+                  ? 'Google Colab may still be finishing a recent shutdown — try waking the GPU again. Check open-music-studio-app server logs or Colab OAuth settings if it keeps failing.'
                   : 'The cloud GPU is temporarily unavailable. Please try again later or contact your studio admin.'}
               </span>
-              {onDismissWakeError && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  aria-label="Dismiss GPU wake error"
-                  onClick={onDismissWakeError}
-                >
-                  <X size={14} />
-                  <span>Dismiss</span>
-                </button>
-              )}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                {user.role === 'admin' && onWakeGpu && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    data-testid="retry-wake-gpu-btn"
+                    disabled={wakeBusy}
+                    onClick={() => void handleWakeClick()}
+                  >
+                    <Power size={13} />
+                    <span>{wakeBusy ? 'Waking…' : 'Retry Wake GPU'}</span>
+                  </button>
+                )}
+                {onDismissWakeError && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    aria-label="Dismiss GPU wake error"
+                    onClick={onDismissWakeError}
+                  >
+                    <X size={14} />
+                    <span>Dismiss</span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
           {children}

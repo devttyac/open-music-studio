@@ -134,6 +134,35 @@ describe('AppShell GPU wake status banners', () => {
     );
   });
 
+  it('shows Retry Wake GPU inside failure banner for admins only and respects wakeBusy', async () => {
+    let resolveWake: (() => void) | null = null;
+    const onWake = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveWake = resolve;
+        }),
+    );
+
+    // Non-admin: hidden
+    const { unmount: uUser } = renderShell(makeWorker('wake_failed'), baseUser, vi.fn(), onWake);
+    expect(screen.queryByTestId('retry-wake-gpu-btn')).toBeNull();
+    uUser();
+
+    // Admin: rendered inside failure banner, invokes onWakeGpu once while busy
+    renderShell(makeWorker('wake_failed'), adminUser, vi.fn(), onWake);
+    const retryBtn = screen.getByTestId('retry-wake-gpu-btn') as HTMLButtonElement;
+    expect(screen.getByTestId('gpu-wake-failed-banner').contains(retryBtn)).toBe(true);
+    fireEvent.click(retryBtn);
+    fireEvent.click(retryBtn);
+    expect(onWake).toHaveBeenCalledTimes(1);
+    expect(retryBtn.disabled).toBe(true);
+    expect(retryBtn.textContent).toContain('Waking…');
+    act(() => {
+      resolveWake?.();
+    });
+    await waitFor(() => expect(retryBtn.disabled).toBe(false));
+  });
+
   it('shows Wake GPU button only to admins when GPU is offline or wake_failed', async () => {
     const onWake = vi.fn(async () => undefined);
 

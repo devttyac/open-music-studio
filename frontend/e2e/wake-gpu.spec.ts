@@ -97,14 +97,21 @@ test.describe('Wake GPU button E2E (real backend + stubbed webhook)', () => {
       return st.calls;
     }).toBeGreaterThan(callsBeforeFail);
 
+    // Verify Retry Wake GPU button appears inside failure banner, test direct retry -> waking
+    const retryBtn = page.getByTestId('retry-wake-gpu-btn');
+    await expect(retryBtn).toBeVisible();
+    await expect(page.getByTestId('gpu-wake-failed-banner').locator('[data-testid="retry-wake-gpu-btn"]')).toBeVisible();
+
     // Dismiss clears the error banner and keeps Wake GPU available for retry
     await page.getByRole('button', { name: /dismiss gpu wake error/i }).click();
     await expect(page.getByTestId('gpu-wake-failed-banner')).toBeHidden();
     await expect(wakeBtn).toBeVisible();
 
-    // 2. Admin success path -> POST /api/worker-control/wake -> waking banner & button hidden
-    const callsBeforeOk = await setStubMode(request, 202);
+    // Trigger failure again and recover directly via Retry Wake GPU inside the banner
     await wakeBtn.click();
+    await expect(page.getByTestId('gpu-wake-failed-banner')).toBeVisible();
+    const callsBeforeOk = await setStubMode(request, 202);
+    await page.getByTestId('retry-wake-gpu-btn').click();
     await expect(page.getByTestId('gpu-waking-banner')).toBeVisible();
     await expect(page.getByTestId('wake-gpu-btn')).toBeHidden();
     await expect.poll(async () => {
@@ -118,6 +125,7 @@ test.describe('Wake GPU button E2E (real backend + stubbed webhook)', () => {
       const userPage = await userCtx.newPage();
       await loginAndUnlock(userPage, userEmail, USER_PASSWORD);
       await expect(userPage.getByTestId('wake-gpu-btn')).toBeHidden();
+      await expect(userPage.getByTestId('retry-wake-gpu-btn')).toBeHidden();
       // Even a direct POST by a non-admin returns 403
       const forbidden = await userPage.request.post('/api/worker-control/wake');
       expect(forbidden.status()).toBe(403);

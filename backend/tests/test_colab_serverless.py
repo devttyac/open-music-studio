@@ -578,3 +578,147 @@ async def test_default_ws_launcher_session_id_and_execute_envelope(
     assert "date" in env["header"] and "T" in env["header"]["date"]
     assert env["buffers"] == []
     assert env["content"]["code"] == "print('hello')"
+
+
+@pytest.mark.asyncio
+async def test_colab_retries_once_on_failed_precondition_error_9(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract regression for live Colab v1beta FAILED_PRECONDITION (gRPC code 9).
+
+    Observed live on 2026-12-25T15:21:39Z (after shutdown at 15:19:09Z), with subsequent
+    retry returning 202 Accepted at 15:22:44Z.
+    """
+    import oms.colab_adapter as ca
+
+    wdir = tmp_path / "worker"
+    wdir.mkdir()
+    (wdir / "oms_worker.py").write_text("print('worker')\n", encoding="utf-8")
+    (wdir / "requirements-gpu.txt").write_text("", encoding="utf-8")
+    (wdir / "requirements-gpu-py313.txt").write_text("", encoding="utf-8")
+
+    async def _noop_ws(_url: str, _token: str, _code: str) -> None:
+        return None
+
+    sleep_calls: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    monkeypatch.setattr(ca.asyncio, "sleep", _fake_sleep)
+
+    async def _run_case(
+        op_errors: list[dict[str, Any] | None],
+        *,
+        runtime_appears_on_get: int = 999,
+        retry_delay: float = 0.0,
+    ):
+        create_calls = {"count": 0}
+        request_ids: list[str] = []
+        get_calls = {"count": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url).split("?", 1)[0]
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(str(request.url)).query)
+            if request.method == "POST" and url == OAUTH_TOKEN_URL:
+                return httpx.Response(200, json={"access_token": "tok-1"})
+            if request.method == "GET" and url == f"{COLAB_API_BASE}/runtimes/oms-worker":
+                get_calls["count"] += 1
+                if get_calls["count"] >= runtime_appears_on_get:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "state": "RUNNING",
+                            "connectionInfo": {
+                                "url": "https://8080-gpu-l4-s-abc123.asia-southeast1.prod.r.colab.dev",
+                                "token": "proxy-tok-refetched",
+                            },
+                        },
+                    )
+                return httpx.Response(404)
+            if request.method == "POST" and url == f"{COLAB_API_BASE}/runtimes":
+                idx = create_calls["count"]
+                create_calls["count"] += 1
+                request_ids.append(qs.get("requestId", [""])[0])
+                err = op_errors[idx]
+                if err is not None:
+                    return httpx.Response(200, json={"done": True, "error": err})
+                return httpx.Response(
+                    200,
+                    json={
+                        "done": True,
+                        "response": {
+                            "connectionInfo": {
+                                "url": "https://8080-gpu-l4-s-abc123.asia-southeast1.prod.r.colab.dev",
+                                "token": "proxy-tok-xyz",
+                            }
+                        },
+                    },
+                )
+            if request.method == "PUT" and "/api/contents/" in url:
+                return httpx.Response(201, json={"ok": True})
+            if request.method == "POST" and url.endswith("/api/kernels"):
+                return httpx.Response(201, json={"id": "k-1"})
+            return httpx.Response(404)
+
+        adapter = ColabWakeAdapter(
+            client_id="client-id-1234567890",
+            client_secret="client-secret-1234567890",
+            refresh_token="refresh-token-1234567890",
+            public_worker_url="https://worker.example.com",
+            worker_token="worker-bearer-token-1234567890",
+            allow_unverified_weights=True,
+            worker_files_dir=wdir,
+            precondition_retry_delay_seconds=retry_delay,
+            transport=httpx.MockTransport(handler),
+            ws_launcher=_noop_ws,
+        )
+        res = await adapter.wake(reason="test", job_count=1)
+        return res, create_calls["count"], request_ids
+
+    # 1. Transient code 9 -> sleeps configured delay, retries once with distinct requestId, succeeds
+    res_ok, attempts_ok, rids_ok = await _run_case([{"code": 9, "message": "FAILED_PRECONDITION"}, None], retry_delay=12.0)
+    assert res_ok.triggered is True
+    assert res_ok.status == "dispatched"
+    assert attempts_ok == 2
+    assert len(set(rids_ok)) == 2 and all(rids_ok)
+    assert sleep_calls == [12.0]
+
+    # 2. Code 9 where runtime appears during sleep -> re-fetches and skips second POST
+    sleep_calls.clear()
+    res_refetch, attempts_refetch, _ = await _run_case(
+        [{"code": 9, "message": "FAILED_PRECONDITION"}],
+        runtime_appears_on_get=2,
+        retry_delay=5.0,
+    )
+    assert res_refetch.triggered is True
+    assert attempts_refetch == 1
+    assert sleep_calls == [5.0]
+
+    # 3. Persistent code 9 -> bounded to exactly 2 attempts, then fails
+    res_fail, attempts_fail, _ = await _run_case([{"code": 9}, {"code": 9}])
+    assert res_fail.triggered is False
+    assert res_fail.status == "failed"
+    assert res_fail.detail == "colab_operation_error_9"
+    assert attempts_fail == 2
+
+    # 4. Non-9 error (e.g. code 8 RESOURCE_EXHAUSTED) -> does NOT retry
+    res_other, attempts_other, _ = await _run_case([{"code": 8}])
+    assert res_other.triggered is False
+    assert res_other.status == "failed"
+    assert res_other.detail == "colab_operation_error_8"
+    assert attempts_other == 1
+
+    # 5. Non-finite or out-of-range delay rejected
+    for bad_delay in (float("inf"), float("nan"), -1.0, 61.0):
+        with pytest.raises(ValueError, match="precondition_retry_delay_seconds"):
+            ColabWakeAdapter(
+                client_id="client-id-1234567890",
+                client_secret="client-secret-1234567890",
+                refresh_token="refresh-token-1234567890",
+                public_worker_url="https://worker.example.com",
+                worker_token="worker-bearer-token-1234567890",
+                allow_unverified_weights=True,
+                worker_files_dir=wdir,
+                precondition_retry_delay_seconds=bad_delay,
+            )
