@@ -27,6 +27,12 @@ import {
   subscribeThemeChanges,
 } from './utils/theme';
 import { AppShell } from './components/AppShell';
+import {
+  ActionPalette,
+  type StudioActionId,
+  loadPinnedActionIds,
+  savePinnedActionIds,
+} from './components/ActionPalette';
 import { type AuthStep, AuthView } from './views/AuthView';
 import { CreateView } from './views/CreateView';
 import { StudioView } from './views/StudioView';
@@ -65,6 +71,12 @@ export const App: React.FC = () => {
   const [studioTrackId, setStudioTrackId] = useState<string | null>(null);
   const [preselectedSeedId, setPreselectedSeedId] = useState<string | null>(null);
 
+  // Actions palette & pinned shortcuts state
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [pinnedActionIds, setPinnedActionIds] = useState<StudioActionId[]>(() => loadPinnedActionIds());
+  const [actionToast, setActionToast] = useState<{ message: string; tone: 'ok' | 'error' } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
   // Persistent Sticky Bottom Master Player
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [currentTrack, setCurrentTrack] = useState<TrackOut | null>(null);
@@ -88,13 +100,51 @@ export const App: React.FC = () => {
     setResolvedTheme(resolved);
   }, []);
 
+  const resetSessionState = useCallback(() => {
+    const audio = audioRef.current;
+    if (audio) {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    }
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setUser(null);
+    setAuthStep('login');
+    setAuthEmail('');
+    setWorkspaces([]);
+    setActiveWorkspaceId('');
+    setTracks([]);
+    setJobs([]);
+    setSeeds([]);
+    setWorker(null);
+    setSseConnected(false);
+    setStudioTrackId(null);
+    setPreselectedSeedId(null);
+    setCurrentTrack(null);
+    setIsPlaying(false);
+    setCurrentTimeSec(0);
+    setDurationSec(0);
+    setPaletteOpen(false);
+    setActionToast(null);
+  }, []);
+
   // Global 401 unauthorized hook
   useEffect(() => {
     setUnauthorizedHandler(() => {
-      setUser(null);
-      setAuthStep('login');
+      resetSessionState();
     });
     return () => setUnauthorizedHandler(null);
+  }, [resetSessionState]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
   }, []);
 
   // Fetch workspaces & studio data once MFA-verified
@@ -322,13 +372,12 @@ export const App: React.FC = () => {
   }, [user, worker]);
 
   const handleLogout = useCallback(async () => {
-    audioRef.current?.pause();
-    setIsPlaying(false);
-    setCurrentTrack(null);
-    await api.auth.logout();
-    setUser(null);
-    setAuthStep('login');
-  }, []);
+    try {
+      await api.auth.logout();
+    } finally {
+      resetSessionState();
+    }
+  }, [resetSessionState]);
 
   const handleOpenInStudio = useCallback((trackId: string) => {
     setStudioTrackId(trackId);
@@ -339,6 +388,145 @@ export const App: React.FC = () => {
     setPreselectedSeedId(seedId);
     setActiveView('create');
   }, []);
+
+  const activePaletteTrack =
+    (studioTrackId ? tracks.find((t) => t.id === studioTrackId) : null) ||
+    currentTrack ||
+    tracks[0] ||
+    null;
+
+  // Global `/` and `Cmd/Ctrl+K` shortcut for the Actions command palette
+  useEffect(() => {
+    if (!user) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase() || '';
+      const isEditable =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(target?.isContentEditable);
+      const otherDialogOpen =
+        !paletteOpen && Boolean(document.querySelector('[role="dialog"], dialog[open]'));
+      if (otherDialogOpen) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      } else if (e.key === '/' && !isEditable && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        setPaletteOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [user, paletteOpen]);
+
+  const handleTogglePinAction = useCallback((actionId: StudioActionId) => {
+    setPinnedActionIds((prev) => {
+      const next = prev.includes(actionId) ? prev.filter((id) => id !== actionId) : [...prev, actionId];
+      savePinnedActionIds(next);
+      return next;
+    });
+  }, []);
+
+  const showActionToast = useCallback((message: string, tone: 'ok' | 'error' = 'ok') => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setActionToast({ message, tone });
+    toastTimerRef.current = window.setTimeout(() => {
+      setActionToast(null);
+      toastTimerRef.current = null;
+    }, 5000);
+  }, []);
+
+  const handleRunPaletteAction = useCallback(
+    async (actionId: StudioActionId) => {
+      const targetTrack = activePaletteTrack;
+      switch (actionId) {
+        case 'create':
+          setActiveView('create');
+          return;
+        case 'library':
+          setActiveView('library');
+          return;
+        case 'seeds':
+          setActiveView('seeds');
+          return;
+        case 'batch':
+          setActiveView('batches');
+          return;
+        case 'wiki':
+          setActiveView('wiki');
+          return;
+        case 'cover':
+          if (targetTrack) setStudioTrackId(targetTrack.id);
+          setActiveView('create');
+          return;
+        case 'repaint':
+        case 'extend':
+          if (targetTrack) {
+            setStudioTrackId(targetTrack.id);
+            setActiveView('studio');
+          }
+          return;
+        case 'stems':
+          if (!targetTrack) return;
+          if (!user?.quota.can_use_stems) {
+            showActionToast('Stem splitting is disabled for your account quota.', 'error');
+            return;
+          }
+          try {
+            await api.tracks.requestStems(targetTrack.id, false);
+            await refreshWorkspaceData(activeWorkspaceId);
+            setStudioTrackId(targetTrack.id);
+            setActiveView('studio');
+            showActionToast(`Queued 4-stem split for "${targetTrack.title}".`, 'ok');
+          } catch (err) {
+            showActionToast(err instanceof Error ? err.message : 'Failed to queue stem split', 'error');
+          }
+          return;
+        case 'download': {
+          if (!targetTrack) return;
+          const a = document.createElement('a');
+          a.href = api.tracks.audioUrl(targetTrack.id, 'wav');
+          a.download = `${targetTrack.title.replace(/[^a-z0-9._-]+/gi, '_')}.wav`;
+          a.click();
+          return;
+        }
+        case 'reverse':
+          if (!targetTrack) return;
+          try {
+            const rev = await api.tracks.reverse(targetTrack.id);
+            await refreshWorkspaceData(activeWorkspaceId);
+            setStudioTrackId(rev.id);
+            playTrack(rev, api.tracks.audioUrl(rev.id, 'wav'));
+            showActionToast(`Created reversed track "${rev.title}".`, 'ok');
+          } catch (err) {
+            showActionToast(err instanceof Error ? err.message : 'Failed to reverse track', 'error');
+          }
+          return;
+        case 'midi':
+          if (!targetTrack) return;
+          try {
+            const res = await api.tracks.exportMidi(targetTrack.id);
+            const url = URL.createObjectURL(res.blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = res.filename;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+            showActionToast(`Downloaded ${res.filename} (${res.notes} notes via ${res.engine}).`, 'ok');
+          } catch (err) {
+            showActionToast(err instanceof Error ? err.message : 'Failed to export MIDI', 'error');
+          }
+          return;
+      }
+    },
+    [activePaletteTrack, activeWorkspaceId, playTrack, refreshWorkspaceData, showActionToast, user],
+  );
 
   if (booting) {
     return (
@@ -414,7 +602,17 @@ export const App: React.FC = () => {
         onOpenCurrentInStudio={() => {
           if (currentTrack) handleOpenInStudio(currentTrack.id);
         }}
+        onOpenActionsPalette={() => setPaletteOpen(true)}
       >
+        {actionToast && (
+          <div
+            className={actionToast.tone === 'error' ? 'banner banner-error' : 'banner banner-ok'}
+            role={actionToast.tone === 'error' ? 'alert' : 'status'}
+            style={{ marginBottom: 12 }}
+          >
+            {actionToast.message}
+          </div>
+        )}
         {activeView === 'create' && (
           <CreateView
             user={user}
@@ -442,6 +640,9 @@ export const App: React.FC = () => {
             currentTimeSec={currentTimeSec}
             onSeekMaster={handleSeekMaster}
             onRefreshData={() => refreshWorkspaceData(activeWorkspaceId)}
+            pinnedActionIds={pinnedActionIds}
+            onRunPaletteAction={(id) => void handleRunPaletteAction(id)}
+            onOpenActionsPalette={() => setPaletteOpen(true)}
           />
         )}
 
@@ -478,6 +679,16 @@ export const App: React.FC = () => {
 
         {activeView === 'wiki' && <WikiView />}
       </AppShell>
+
+      <ActionPalette
+        open={paletteOpen}
+        activeTrack={activePaletteTrack}
+        pinnedIds={pinnedActionIds}
+        canUseStems={user.quota.can_use_stems}
+        onClose={() => setPaletteOpen(false)}
+        onRunAction={(id) => void handleRunPaletteAction(id)}
+        onTogglePin={handleTogglePinAction}
+      />
     </>
   );
 };

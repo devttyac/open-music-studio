@@ -94,3 +94,20 @@ Check the Top Bar GPU capsule at any time:
 - **Voice-Cloning & Recording Consent:** Upload or record only voices, instruments, and audio recordings that you own or have explicit written consent to process and transform. Do not impersonate real individuals without permission.
 - **Synthetic-Audio Provenance:** Tracks produced by Open Music Studio are AI-generated synthetic audio (`engine_id` and generation metadata are retained in each track's Inspector record). Clearly label or disclose synthetic origin when sharing or publishing outputs.
 - **Upstream Open-Source Model Licenses:** Audio synthesis and stem separation rely on third-party open-source models — **ACE-Step 1.5** (with its bundled **Qwen 5Hz-LM** planner) and **Demucs (`htdemucs`)** (see `docs/SBOM-ML-BOM.md`). Review each upstream model's license and model card terms before commercial distribution of generated audio.
+
+---
+
+## Actions & `/` Slash-Command Palette
+
+Press **`/`** (outside text inputs), **`Cmd+K` / `Ctrl+K`**, or click **Actions `/`** in the Top Bar to open the context-aware command palette.
+
+- **Keyboard navigation:** Type to filter commands, press `↑`/`↓` to move, `Enter` to run, and `Esc` to close.
+- **Pin favorites:** Click the pin icon beside any command to keep it as a one-click button in the Studio workbench bar (saved locally in your browser).
+- **Available slash commands:** `/reverse`, `/midi`, `/cover`, `/repaint`, `/extend`, `/stems`, `/download`, `/create`, `/batch`, `/library`, `/seeds`, and `/wiki`.
+
+### Reverse Audio (`/reverse`)
+Creates a frame-accurate reversed copy of any owned ready PCM WAV track directly on the Studio server (`$0` GPU, streamed in 64 KB chunks). The reversed track is linked to its parent in track lineage, counts against your storage quota, and logs `track.reversed` to the audit trail.
+
+### Audio-to-MIDI (`/midi`)
+Exports a downloadable Standard MIDI File (`.mid`, SMF Type 0) from any owned ready track or stem (`POST /api/tracks/{track_id}/midi`, optional API-only `?stem=vocals|drums|bass|other`). Uses **Spotify Basic Pitch (ONNX)** automatically when `basic-pitch` is installed in the runtime, and otherwise falls back to the built-in zero-dependency CPU pitch/onset tracker (`oms-cpu-pitch-v1`).
+

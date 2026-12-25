@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import math
+import os
+import secrets
+import selectors
 import shutil
+import signal
+import stat
 import struct
 import subprocess
+import tempfile
+import threading
+import time
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -133,6 +142,121 @@ class ProbeResult:
     has_video: bool
 
 
+def _build_minimal_media_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Construct a minimal allowlisted environment without application secrets."""
+    env: dict[str, str] = {}
+    for key in ("PATH", "LANG", "LC_ALL", "TMPDIR"):
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+    """Best-effort SIGKILL of the entire process group (pid == pgid under start_new_session=True)."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_media_subprocess(
+    cmd: list[str],
+    *,
+    timeout: float,
+    max_stdout_bytes: int = 2 * 1024 * 1024,
+    max_stderr_bytes: int = 256 * 1024,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a media/DSP subprocess isolated in its own process group with minimal env and bounded reads."""
+    proc_env = env if env is not None else _build_minimal_media_env()
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=proc_env,
+        shell=False,
+        start_new_session=True,
+        close_fds=True,
+    )
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    sel = selectors.DefaultSelector()
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    stdout_total = 0
+    stderr_total = 0
+    try:
+        if proc.stdout is not None:
+            os.set_blocking(proc.stdout.fileno(), False)
+            sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+        if proc.stderr is not None:
+            os.set_blocking(proc.stderr.fileno(), False)
+            sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_process_group(proc)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            events = sel.select(timeout=min(remaining, 0.2))
+            for key, _ in events:
+                fh = key.fileobj
+                chunk = os.read(fh.fileno(), 65536)
+                if not chunk:
+                    sel.unregister(fh)
+                    continue
+                if key.data == "stdout":
+                    stdout_total += len(chunk)
+                    if stdout_total > max_stdout_bytes:
+                        _kill_process_group(proc)
+                        raise AudioValidationError("Subprocess stdout exceeded maximum allowed size")
+                    stdout_chunks.append(chunk)
+                else:
+                    if stderr_total < max_stderr_bytes:
+                        keep = max_stderr_bytes - stderr_total
+                        stderr_chunks.append(chunk[:keep])
+                    stderr_total += len(chunk)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _kill_process_group(proc)
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        try:
+            returncode = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            raise
+    except BaseException:
+        if proc.poll() is None:
+            _kill_process_group(proc)
+        raise
+    finally:
+        sel.close()
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    return subprocess.CompletedProcess(
+        args=cmd,
+        returncode=returncode,
+        stdout=b"".join(stdout_chunks).decode("utf-8", errors="replace"),
+        stderr=b"".join(stderr_chunks).decode("utf-8", errors="replace"),
+    )
+
+
 def probe_audio_sync(file_path: Path, *, demuxer: str | None = None) -> ProbeResult:
     """Inspect media streams using hardened `ffprobe` with list args ONLY (`shell=False`)."""
     ffprobe_bin = _find_binary("ffprobe")
@@ -154,14 +278,11 @@ def probe_audio_sync(file_path: Path, *, demuxer: str | None = None) -> ProbeRes
             str(file_path),
         ]
     )
-    proc = subprocess.run(
+    proc = _run_media_subprocess(
         cmd,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
         timeout=30,
-        shell=False,
-        check=False,
+        max_stdout_bytes=2 * 1024 * 1024,
+        max_stderr_bytes=256 * 1024,
     )
     if proc.returncode != 0:
         raise AudioValidationError("Corrupt or unreadable audio file")
@@ -266,14 +387,11 @@ def normalize_to_48k_wav_sync(
         )
     cmd.append(str(dest_wav_path))
 
-    proc = subprocess.run(
+    proc = _run_media_subprocess(
         cmd,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
         timeout=120,
-        shell=False,
-        check=False,
+        max_stdout_bytes=2 * 1024 * 1024,
+        max_stderr_bytes=256 * 1024,
     )
     if proc.returncode != 0 or not dest_wav_path.exists():
         raise AudioValidationError("Failed to normalize uploaded audio via ffmpeg")
@@ -357,13 +475,183 @@ async def normalize_and_compute_peaks(
     return probe, peaks
 
 
+def read_regular_file_capped(src_path: Path, *, max_bytes: int = 150 * 1024 * 1024) -> bytes:
+    """Safely read a regular non-symlink file with O_NOFOLLOW, fstat(S_ISREG), and strict byte cap."""
+    if src_path.is_symlink():
+        raise AudioValidationError("Refusing symlink audio path")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(src_path), flags)
+    except OSError as exc:
+        raise AudioValidationError("Audio file cannot be opened safely") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AudioValidationError("Audio path is not a regular file")
+        if st.st_size == 0:
+            raise AudioValidationError("Audio file is empty")
+        if st.st_size > max_bytes:
+            raise AudioValidationError("Audio file exceeds maximum allowed size")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise AudioValidationError("Audio file exceeds maximum allowed size")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _reverse_frames_chunk(chunk: bytes, frame_size: int) -> bytes:
+    """Reverse complete audio frames inside a byte chunk without full-file copies."""
+    if frame_size == 1:
+        return chunk[::-1]
+    if frame_size == 2:
+        return memoryview(chunk).cast("H")[::-1].tobytes()
+    if frame_size == 4:
+        return memoryview(chunk).cast("I")[::-1].tobytes()
+    if frame_size == 8:
+        return memoryview(chunk).cast("Q")[::-1].tobytes()
+    # 3-byte (24-bit mono) or 6-byte (24-bit stereo)
+    n_frames = len(chunk) // frame_size
+    out = bytearray(len(chunk))
+    for i in range(n_frames):
+        src_off = (n_frames - 1 - i) * frame_size
+        dst_off = i * frame_size
+        out[dst_off : dst_off + frame_size] = chunk[src_off : src_off + frame_size]
+    return bytes(out)
+
+
+def _write_wav_header(nchannels: int, sampwidth: int, framerate: int, data_bytes: int) -> bytes:
+    """Build a canonical 44-byte RIFF/WAVE PCM header."""
+    byte_rate = framerate * nchannels * sampwidth
+    block_align = nchannels * sampwidth
+    riff_size = 36 + data_bytes
+    return struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        riff_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,  # PCM
+        nchannels,
+        framerate,
+        byte_rate,
+        block_align,
+        sampwidth * 8,
+        b"data",
+        data_bytes,
+    )
+
+
+def reverse_wav_to_file(
+    src_path: Path,
+    dest_path: Path,
+    *,
+    max_bytes: int = 150 * 1024 * 1024,
+    cancel_event: threading.Event | None = None,
+) -> tuple[int, float]:
+    """Stream-reverse an uncompressed PCM WAV file backwards in 64 KB chunks with O(1) memory."""
+    if src_path.is_symlink():
+        raise AudioValidationError("Refusing symlink audio path")
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        src_fd = os.open(str(src_path), os.O_RDONLY | no_follow)
+    except OSError as exc:
+        raise AudioValidationError("Audio file cannot be opened safely") from exc
+
+    tmp_path = dest_path.parent / f".{dest_path.name}.{secrets.token_hex(8)}.tmp"
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    with os.fdopen(src_fd, "rb") as src_fh:
+        st = os.fstat(src_fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise AudioValidationError("Audio path is not a regular file")
+        if st.st_size == 0 or st.st_size > max_bytes:
+            raise AudioValidationError("Audio file is empty or exceeds maximum allowed size")
+        try:
+            with wave.open(src_fh, "rb") as wf:
+                nchannels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                framerate = wf.getframerate()
+                nframes = wf.getnframes()
+                comptype = wf.getcomptype()
+                if comptype != "NONE":
+                    raise AudioValidationError("Only uncompressed PCM WAV audio can be reversed")
+                if nchannels not in (1, 2) or sampwidth not in (1, 2, 3, 4) or framerate <= 0 or nframes <= 0:
+                    raise AudioValidationError("Unsupported WAV format parameters for reversal")
+                frame_size = nchannels * sampwidth
+                total_data_bytes = nframes * frame_size
+                data_start = src_fh.tell()
+                if data_start + total_data_bytes > st.st_size:
+                    total_data_bytes = max(0, ((st.st_size - data_start) // frame_size) * frame_size)
+                if total_data_bytes <= 0:
+                    raise AudioValidationError("WAV frame buffer is empty or misaligned")
+                actual_frames = total_data_bytes // frame_size
+
+                chunk_frames = max(1, 65536 // frame_size)
+                chunk_bytes = chunk_frames * frame_size
+                out_fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | no_follow, 0o640)
+                try:
+                    with os.fdopen(out_fd, "wb") as dst_fh:
+                        dst_fh.write(_write_wav_header(nchannels, sampwidth, framerate, total_data_bytes))
+                        remaining = total_data_bytes
+                        while remaining > 0:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise AudioValidationError("Audio reversal cancelled")
+                            to_read = min(chunk_bytes, remaining)
+                            src_pos = data_start + remaining - to_read
+                            src_fh.seek(src_pos)
+                            chunk = src_fh.read(to_read)
+                            if len(chunk) != to_read:
+                                raise AudioValidationError("Unexpected EOF while reversing WAV")
+                            dst_fh.write(_reverse_frames_chunk(chunk, frame_size))
+                            remaining -= to_read
+                        dst_fh.flush()
+                        os.fsync(dst_fh.fileno())
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+        except (wave.Error, EOFError) as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise AudioValidationError("Invalid or corrupted WAV audio file") from exc
+
+    if cancel_event is not None and cancel_event.is_set():
+        tmp_path.unlink(missing_ok=True)
+        raise AudioValidationError("Audio reversal cancelled")
+
+    try:
+        os.replace(str(tmp_path), str(dest_path))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    out_size = 44 + total_data_bytes
+    duration_sec = round(actual_frames / float(framerate), 3)
+    return out_size, duration_sec
+
+
+def reverse_wav_bytes(src_path: Path, *, max_bytes: int = 150 * 1024 * 1024) -> tuple[bytes, float]:
+    """Reverse an uncompressed PCM WAV file and return (wav_bytes, duration_sec)."""
+    with tempfile.TemporaryDirectory(prefix="oms-rev-") as tmp_dir:
+        dest = Path(tmp_dir) / "reversed.wav"
+        _, duration_sec = reverse_wav_to_file(src_path, dest, max_bytes=max_bytes)
+        return dest.read_bytes(), duration_sec
+
+
 # ---------------------------------------------------------------------------
 # RFC 9110 HTTP 206 Partial Content Range Streaming (Safari + Chromium)
 # ---------------------------------------------------------------------------
 
 
 def _iter_file_range(path: Path, start: int, length: int, chunk_size: int = 65536) -> Iterator[bytes]:
-    with open(path, "rb") as fh:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    with os.fdopen(fd, "rb") as fh:
         fh.seek(start)
         remaining = length
         while remaining > 0:
@@ -380,20 +668,28 @@ def build_range_audio_response(
     media_type: str = "audio/wav",
     download_filename: str | None = None,
 ) -> Response:
-    """Serve an audio file with full RFC 9110 `206 Partial Content` & `Accept-Ranges: bytes`."""
-    if not file_path.exists() or not file_path.is_file():
+    """Serve an audio file with full RFC 9110 `206 Partial Content`, `O_NOFOLLOW`, and `nosniff`."""
+    if file_path.is_symlink():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio file not found")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(file_path), flags)
+    except OSError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio file not found")
+    try:
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio file not found")
 
-    file_size = file_path.stat().st_size
-    if file_size == 0:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio file is empty")
-
-    stat = file_path.stat()
-    etag = f'"{stat.st_mtime_ns:x}-{file_size:x}"'
+    file_size = st.st_size
+    etag = f'"{st.st_mtime_ns:x}-{file_size:x}"'
     base_headers = {
         "Accept-Ranges": "bytes",
         "ETag": etag,
         "Cache-Control": "private, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
     }
     if download_filename:
         safe_name = "".join(

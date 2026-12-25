@@ -9,6 +9,7 @@ import React, { useState } from 'react';
 import {
   Activity,
   BookOpen,
+  Command,
   FolderPlus,
   Headphones,
   Layers,
@@ -70,6 +71,7 @@ export interface AppShellProps {
   onSelectOutputDevice: (deviceId: string) => void;
   onToggleStarCurrent: () => void;
   onOpenCurrentInStudio: () => void;
+  onOpenActionsPalette?: () => void;
   children: React.ReactNode;
 }
 
@@ -103,6 +105,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   onSelectOutputDevice,
   onToggleStarCurrent,
   onOpenCurrentInStudio,
+  onOpenActionsPalette,
   children,
 }) => {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -324,6 +327,21 @@ export const AppShell: React.FC<AppShellProps> = ({
           </div>
 
           <div className="topbar-right">
+            {onOpenActionsPalette && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                data-testid="actions-palette-btn"
+                aria-label="Open actions command palette"
+                title="Actions & slash commands (/ or Cmd+K)"
+                onClick={onOpenActionsPalette}
+              >
+                <Command size={13} />
+                <span>Actions</span>
+                <kbd className="mono" style={{ fontSize: 10.5, opacity: 0.7 }}>/</kbd>
+              </button>
+            )}
+
             <div className={gpuPillClass} data-testid="gpu-status-pill" title="GPU Worker Telemetry">
               <span className="status-dot" aria-hidden="true" />
               <span>{gpuPillLabel}</span>

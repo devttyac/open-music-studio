@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import threading
+import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -15,17 +17,27 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from oms.audio import build_range_audio_response
+from oms.audio import (
+    AudioValidationError,
+    build_range_audio_response,
+    compute_waveform_peaks_sync,
+    reverse_wav_to_file,
+)
+from oms.audit import append_audit_event
 from oms.auth import (
     AuthContext,
     assert_owned,
     enforce_job_quotas,
+    enforce_storage_quota,
+    get_client_ip,
+    get_correlation_id,
     get_db,
     get_sse_broker,
     get_storage,
     require_user,
 )
-from oms.models import Job, Track, TrackStem, Workspace, utcnow
+from oms.midi import transcribe_wav_to_midi
+from oms.models import Job, Track, TrackStem, Workspace, new_uuid, utcnow
 from oms.schemas import (
     ExtendRequest,
     JobOut,
@@ -45,6 +57,22 @@ from oms.storage import StorageManager
 router = APIRouter(prefix="/api/tracks", tags=["tracks"])
 
 _VALID_STEMS = frozenset({"vocals", "drums", "bass", "other"})
+_AUDIO_DSP_SEMAPHORE = asyncio.Semaphore(2)
+_USER_QUOTA_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _get_user_quota_lock(user_id: str) -> asyncio.Lock:
+    if len(_USER_QUOTA_LOCKS) > 1024:
+        for uid in list(_USER_QUOTA_LOCKS.keys()):
+            if not _USER_QUOTA_LOCKS[uid].locked():
+                _USER_QUOTA_LOCKS.pop(uid, None)
+            if len(_USER_QUOTA_LOCKS) <= 512:
+                break
+    lock = _USER_QUOTA_LOCKS.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _USER_QUOTA_LOCKS[user_id] = lock
+    return lock
 
 
 def _escape_like_pattern(raw: str) -> str:
@@ -646,3 +674,230 @@ async def submit_stem_split(
     await db.refresh(job)
     sse_broker.publish(ctx.user.id, "job_update", {"job_id": job.id, "status": job.status})
     return JobOut.model_validate(job)
+
+
+@router.post("/{track_id}/reverse", response_model=TrackOut, status_code=status.HTTP_201_CREATED)
+async def reverse_track(
+    track_id: str,
+    request: Request,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageManager = Depends(get_storage),
+    sse_broker: SSEBroker = Depends(get_sse_broker),
+) -> TrackOut:
+    """Reverse an owned ready track's PCM WAV audio locally ($0 GPU) and save as a linked Track."""
+    track = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    if track.status == "deleted":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Track not found")
+    if track.status != "ready":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only ready tracks can be reversed")
+
+    src_path = storage.resolve_safe(track.audio_wav_path)
+    if not src_path.exists() or not src_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Track audio file not found")
+
+    new_track_id = new_uuid()
+    wav_rel = storage.track_rel_path(ctx.user.id, new_track_id, ext=".wav")
+    peaks_rel = storage.peaks_rel_path(ctx.user.id, new_track_id)
+    dest_wav = storage.resolve_safe(wav_rel)
+    written_rels: list[str] = []
+    cancel_event = threading.Event()
+    user_lock = _get_user_quota_lock(ctx.user.id)
+
+    async with user_lock:
+        async with _AUDIO_DSP_SEMAPHORE:
+            await enforce_storage_quota(
+                db, user=ctx.user, quota=ctx.quota, incoming_bytes=int(track.size_bytes or 0) + 16384
+            )
+            try:
+                wav_size, duration_sec = await asyncio.wait_for(
+                    asyncio.to_thread(reverse_wav_to_file, src_path, dest_wav, cancel_event=cancel_event),
+                    timeout=25.0,
+                )
+                written_rels.append(wav_rel)
+            except AudioValidationError as exc:
+                storage.delete_rel_path(wav_rel)
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=str(exc),
+                ) from exc
+            except asyncio.TimeoutError as exc:
+                cancel_event.set()
+                storage.delete_rel_path(wav_rel)
+                raise HTTPException(
+                    status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                    detail="Audio reversal timed out",
+                ) from exc
+
+            try:
+                peaks_payload = await asyncio.to_thread(compute_waveform_peaks_sync, dest_wav, 256)
+                peaks_bytes = json.dumps(peaks_payload, separators=(",", ":")).encode("utf-8")
+                await enforce_storage_quota(
+                    db, user=ctx.user, quota=ctx.quota, incoming_bytes=wav_size + len(peaks_bytes)
+                )
+                await asyncio.to_thread(storage.write_bytes_atomic, peaks_rel, peaks_bytes)
+                written_rels.append(peaks_rel)
+
+                now = utcnow()
+                job = Job(
+                    owner_user_id=ctx.user.id,
+                    workspace_id=track.workspace_id,
+                    job_type="reverse",
+                    engine_id="oms-dsp-reverse",
+                    status="completed",
+                    payload_json={"parent_track_id": track.id},
+                    estimated_cu=0.0,
+                    created_at=now,
+                    claimed_at=now,
+                    completed_at=now,
+                )
+                db.add(job)
+                await db.flush()
+
+                base_title = sanitize_untrusted_text(track.title, 149) or "Track"
+                new_track = Track(
+                    id=new_track_id,
+                    owner_user_id=ctx.user.id,
+                    workspace_id=track.workspace_id,
+                    job_id=job.id,
+                    parent_track_id=track.id,
+                    parent_seed_id=track.parent_seed_id,
+                    operation="reverse",
+                    status="ready",
+                    title=f"{base_title} (Reversed)",
+                    lyrics=sanitize_untrusted_text(track.lyrics, 8000) if track.lyrics else None,
+                    style_prompt=sanitize_untrusted_text(track.style_prompt, 2000) if track.style_prompt else None,
+                    exclude_style=sanitize_untrusted_text(track.exclude_style, 500) if track.exclude_style else None,
+                    bpm=track.bpm,
+                    duration_sec=duration_sec,
+                    seed_value=track.seed_value,
+                    engine_id="oms-dsp-reverse",
+                    audio_wav_path=wav_rel,
+                    peaks_rel_path=peaks_rel,
+                    size_bytes=wav_size,
+                )
+                db.add(new_track)
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                for rel in written_rels:
+                    storage.delete_rel_path(rel)
+                raise
+
+    await append_audit_event(
+        db,
+        actor_user_id=ctx.user.id,
+        action="track.reversed",
+        target_type="track",
+        target_id=new_track.id,
+        ip_address=get_client_ip(request),
+        correlation_id=get_correlation_id(request),
+        metadata={"parent_track_id": track.id, "size_bytes": wav_size},
+    )
+    await db.refresh(new_track)
+    sse_broker.publish(
+        ctx.user.id,
+        "track_ready",
+        {"track_id": new_track.id, "operation": "reverse", "title": new_track.title},
+    )
+    return TrackOut.model_validate(new_track)
+
+
+@router.post("/{track_id}/midi")
+async def export_track_midi(
+    track_id: str,
+    request: Request,
+    stem: str | None = Query(default=None),
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageManager = Depends(get_storage),
+) -> Response:
+    """Transcribe an owned ready track (or stem) into a Standard MIDI File (.mid) download."""
+    track = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    if track.status == "deleted":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Track not found")
+    if track.status != "ready":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only ready tracks can be exported to MIDI")
+
+    stem_row: TrackStem | None = None
+    if stem is not None:
+        stem_clean = stem.strip().lower()
+        if stem_clean not in _VALID_STEMS:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid stem name")
+        stem_row = (
+            await db.execute(
+                select(TrackStem).where(
+                    TrackStem.track_id == track.id,
+                    TrackStem.owner_user_id == ctx.user.id,
+                    TrackStem.stem_name == stem_clean,
+                )
+            )
+        ).scalar_one_or_none()
+        if stem_row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stem not found")
+        src_path = storage.resolve_safe(stem_row.storage_rel_path)
+        safe_filename = f"track-{track.id}-{stem_clean}.mid"
+    else:
+        stem_clean = None
+        src_path = storage.resolve_safe(track.audio_wav_path)
+        safe_filename = f"track-{track.id}.mid"
+
+    if not src_path.exists() or not src_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source audio file not found")
+
+    cancel_event = threading.Event()
+    user_lock = _get_user_quota_lock(ctx.user.id)
+    async with user_lock:
+        async with _AUDIO_DSP_SEMAPHORE:
+            deadline = time.monotonic() + 25.0
+            try:
+                midi_bytes, engine, note_count = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        transcribe_wav_to_midi,
+                        src_path,
+                        bpm=track.bpm or 120,
+                        track_name=sanitize_untrusted_text(track.title, 64) or "Open Music Studio",
+                        cancel_event=cancel_event,
+                        deadline_monotonic=deadline,
+                    ),
+                    timeout=25.0,
+                )
+            except AudioValidationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=str(exc),
+                ) from exc
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                cancel_event.set()
+                raise HTTPException(
+                    status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                    detail="MIDI transcription timed out",
+                ) from exc
+            finally:
+                cancel_event.set()
+
+    if stem_row is not None:
+        stem_row.last_accessed_at = utcnow()
+        await db.commit()
+
+    await append_audit_event(
+        db,
+        actor_user_id=ctx.user.id,
+        action="track.midi_exported",
+        target_type="track",
+        target_id=track.id,
+        ip_address=get_client_ip(request),
+        correlation_id=get_correlation_id(request),
+        metadata={"stem": stem_clean, "engine": engine, "notes": note_count},
+    )
+    return Response(
+        content=midi_bytes,
+        media_type="audio/midi",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            "X-OMS-MIDI-Engine": engine,
+            "X-OMS-MIDI-Notes": str(note_count),
+        },
+    )

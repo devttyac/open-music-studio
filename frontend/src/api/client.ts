@@ -491,6 +491,50 @@ export const api = {
     stemsZipUrl(trackId: string): string {
       return `/api/tracks/${encodeURIComponent(trackId)}/stems/export.zip`;
     },
+    reverse(trackId: string): Promise<TrackOut> {
+      return apiRequest<TrackOut>(`/api/tracks/${encodeURIComponent(trackId)}/reverse`, {
+        method: 'POST',
+      });
+    },
+    async exportMidi(
+      trackId: string,
+      stem?: StemName,
+    ): Promise<{ blob: Blob; filename: string; engine: string; notes: number }> {
+      const qs = stem ? `?stem=${encodeURIComponent(stem)}` : '';
+      const headers: Record<string, string> = {};
+      const csrf = getCsrfToken();
+      if (csrf) {
+        headers['x-csrf-token'] = csrf;
+      }
+      const response = await fetch(`/api/tracks/${encodeURIComponent(trackId)}/midi${qs}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+      });
+      if (!response.ok) {
+        const contentType = response.headers.get('content-type') || '';
+        const parsed: unknown = contentType.includes('application/json')
+          ? await response.json().catch(() => null)
+          : await response.text().catch(() => '');
+        const err = parseErrorPayload(response.status, parsed);
+        if (response.status === 401) {
+          setCsrfToken(null);
+          clearComposerDraftStorage();
+          unauthorizedListener?.(err);
+        }
+        throw err;
+      }
+      const blob = await response.blob();
+      const engine = response.headers.get('x-oms-midi-engine') || 'oms-cpu-pitch-v1';
+      const notesRaw = Number.parseInt(response.headers.get('x-oms-midi-notes') || '0', 10);
+      const safeSuffix = stem ? `-${stem}` : '';
+      return {
+        blob,
+        filename: `track-${trackId}${safeSuffix}.mid`,
+        engine,
+        notes: Number.isFinite(notesRaw) ? notesRaw : 0,
+      };
+    },
   },
 
   // -------------------------------------------------------------------------
