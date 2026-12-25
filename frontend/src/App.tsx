@@ -43,6 +43,29 @@ import { StatsView } from './views/StatsView';
 import { AdminView } from './views/AdminView';
 import { WikiView } from './views/WikiView';
 
+function makePendingWorker(
+  prev: WorkerTelemetry | null,
+  nextStatus: 'waking' | 'wake_failed',
+  provider?: string,
+): WorkerTelemetry {
+  return {
+    worker_id: prev?.worker_id || `${provider || 'serverless'}-pending`,
+    gpu_model: prev?.gpu_model || 'L4',
+    status: nextStatus,
+    busy: false,
+    active_job_id: null,
+    vram_used_mb: prev?.vram_used_mb || 0,
+    vram_total_mb: prev?.vram_total_mb || 0,
+    uptime_sec: 0,
+    idle_sec: 0,
+    idle_shutdown_minutes: prev?.idle_shutdown_minutes || 1,
+    auto_shutdown_remaining_sec: 0,
+    estimated_cu_session: prev?.estimated_cu_session || 0,
+    shutdown_requested: false,
+    last_seen_at: new Date().toISOString(),
+  };
+}
+
 export const App: React.FC = () => {
   // Theme state (Light / Dark / System)
   const [themePref, setThemePref] = useState<ThemePreference>(() => getStoredThemePreference());
@@ -237,31 +260,12 @@ export const App: React.FC = () => {
       },
       onWorkerStatus: (payload) => {
         const evt = payload as { status?: string; provider?: string } | undefined;
-        const makePendingWorker = (
-          prev: WorkerTelemetry | null,
-          nextStatus: 'waking' | 'wake_failed',
-        ): WorkerTelemetry => ({
-          worker_id: prev?.worker_id || `${evt?.provider || 'serverless'}-pending`,
-          gpu_model: prev?.gpu_model || 'L4',
-          status: nextStatus,
-          busy: false,
-          active_job_id: null,
-          vram_used_mb: prev?.vram_used_mb || 0,
-          vram_total_mb: prev?.vram_total_mb || 0,
-          uptime_sec: 0,
-          idle_sec: 0,
-          idle_shutdown_minutes: prev?.idle_shutdown_minutes || 1,
-          auto_shutdown_remaining_sec: 0,
-          estimated_cu_session: prev?.estimated_cu_session || 0,
-          shutdown_requested: false,
-          last_seen_at: new Date().toISOString(),
-        });
         if (evt?.status === 'waking') {
-          setWorker((prev) => makePendingWorker(prev, 'waking'));
+          setWorker((prev) => makePendingWorker(prev, 'waking', evt?.provider));
           return;
         }
         if (evt?.status === 'wake_failed') {
-          setWorker((prev) => makePendingWorker(prev, 'wake_failed'));
+          setWorker((prev) => makePendingWorker(prev, 'wake_failed', evt?.provider));
           return;
         }
         api.stats
@@ -466,6 +470,48 @@ export const App: React.FC = () => {
     }, 5000);
   }, []);
 
+  const handleWakeGpu = useCallback(async () => {
+    try {
+      const res = await api.workerControl.wake();
+      if (res.status === 'already_online') {
+        const s = await api.stats.me().catch(() => null);
+        if (s) {
+          const w = s.workers.find((x) => x.status !== 'offline') || s.workers[0] || null;
+          setWorker(w);
+        }
+        return;
+      }
+      if (
+        res.triggered ||
+        res.status === 'dispatched' ||
+        res.status === 'waking' ||
+        res.status === 'accepted'
+      ) {
+        setWorker((prev) => makePendingWorker(prev, 'waking', res.provider));
+        showActionToast('Cloud GPU wake requested. Startup takes about 2–4 minutes.', 'ok');
+        return;
+      }
+      if (res.status === 'coalesced') {
+        setWorker((prev) => makePendingWorker(prev, 'waking', res.provider));
+        showActionToast('Cloud GPU wake is already in progress.', 'ok');
+        return;
+      }
+      if (res.status === 'failed') {
+        setWorker((prev) => makePendingWorker(prev, 'wake_failed', res.provider));
+        showActionToast('Unable to wake the cloud GPU runtime. Check server logs.', 'error');
+        return;
+      }
+      if (res.status === 'disabled') {
+        showActionToast('Serverless GPU auto-wake is disabled on this server.', 'error');
+        return;
+      }
+      showActionToast('Cloud GPU wake request was not triggered.', 'error');
+    } catch {
+      setWorker((prev) => makePendingWorker(prev, 'wake_failed'));
+      showActionToast('Unable to wake the cloud GPU runtime. Check server logs.', 'error');
+    }
+  }, [showActionToast]);
+
   const handleRunPaletteAction = useCallback(
     async (actionId: StudioActionId) => {
       const targetTrack = activePaletteTrack;
@@ -604,6 +650,7 @@ export const App: React.FC = () => {
           setWorker((prev) => (prev?.status === 'wake_failed' ? null : prev));
         }}
         sseConnected={sseConnected}
+        onWakeGpu={handleWakeGpu}
         onShutdownGpu={handleShutdownGpu}
         themePref={themePref}
         resolvedTheme={resolvedTheme}

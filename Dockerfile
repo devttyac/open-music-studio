@@ -5,7 +5,7 @@
 # Production release builds should additionally pin the immutable image digest:
 #   FROM node:22.14.0-alpine3.21@sha256:<verified-digest> AS frontend-builder
 # ==============================================================================
-FROM node:22.14.0-alpine3.21 AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:22.14.0-alpine3.21 AS frontend-builder
 
 WORKDIR /frontend
 COPY frontend/ ./

@@ -172,4 +172,22 @@ describe('ActionPalette', () => {
     fireEvent.keyDown(pinBtn, { key: 'Enter' });
     expect(onRunAction).not.toHaveBeenCalled();
   });
+
+  it('truncates long target track titles with a tooltip title attribute', () => {
+    const longTitle = 'upbeat synthwave with warm analog pads (Reversed) (Reversed) (Reversed)';
+    render(
+      <ActionPalette
+        open
+        activeTrack={{ ...sampleTrack, title: longTitle }}
+        pinnedIds={['reverse']}
+        onClose={vi.fn()}
+        onRunAction={vi.fn()}
+        onTogglePin={vi.fn()}
+      />,
+    );
+    const label = screen.getByTitle(longTitle);
+    expect(label.style.overflow).toBe('hidden');
+    expect(label.style.textOverflow).toBe('ellipsis');
+    expect(label.style.whiteSpace).toBe('nowrap');
+  });
 });

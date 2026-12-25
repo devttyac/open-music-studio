@@ -701,3 +701,312 @@ async def test_enqueue_and_batch_create_enforce_per_user_cooldown(app) -> None:
         assert calls == 1
     finally:
         await user_ac.aclose()
+
+
+@pytest.mark.asyncio
+async def test_run_lease_reaper_once_auto_wakes_queued_jobs(app) -> None:
+    from oms.main import _run_lease_reaper_once
+
+    calls: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(202, json={"accepted": True})
+
+    adapter = WebhookWakeAdapter(
+        provider_name="modal",
+        wake_url="https://demo--oms-wake.modal.run/wake",
+        wake_token="wake-token-reaper-0123456789abcdef",
+        transport=httpx.MockTransport(handler),
+    )
+    app.state.wake_coordinator = ServerlessWakeCoordinator(
+        adapter=adapter,
+        sse_broker=app.state.sse_broker,
+        cooldown_seconds=30,
+        offline_threshold_seconds=45,
+    )
+
+    # No queued jobs -> does not wake
+    await _run_lease_reaper_once(app)
+    await asyncio.sleep(0.05)
+    await app.state.wake_coordinator.aclose()
+    assert calls == []
+
+    # Add a queued job with no online worker -> auto-wakes with reason=queued_jobs_reaper
+    user, _ = await create_user_in_db(app, email="reaper@example.com", password="UserPass123!@#", role="user")
+    user_ac, user_auth = await login_and_enroll_mfa(app, "reaper@example.com", "UserPass123!@#")
+    try:
+        async with app.state.session_factory() as db:
+            db.add(
+                Job(
+                    owner_user_id=user.id,
+                    workspace_id=user_auth["workspace_id"],
+                    job_type="text2music",
+                    engine_id="ace-step-1.5",
+                    status="queued",
+                    payload_json={},
+                    max_attempts=3,
+                )
+            )
+            await db.commit()
+
+        await _run_lease_reaper_once(app)
+        await asyncio.sleep(0.05)
+        await app.state.wake_coordinator.aclose()
+        assert len(calls) == 1
+        assert calls[0]["reason"] == "queued_jobs_reaper"
+        assert calls[0]["queued_jobs"] == 1
+
+        # Active online worker skips wake even when cooldown has elapsed
+        app.state.wake_coordinator._last_wake_monotonic = 0.0
+        async with app.state.session_factory() as db:
+            db.add(
+                WorkerHeartbeat(
+                    worker_id="reaper-live-1",
+                    gpu_model="L4",
+                    status="online",
+                    last_seen_at=utcnow(),
+                )
+            )
+            await db.commit()
+
+        await _run_lease_reaper_once(app)
+        await asyncio.sleep(0.05)
+        await app.state.wake_coordinator.aclose()
+        assert len(calls) == 1
+    finally:
+        await user_ac.aclose()
+
+
+@pytest.mark.asyncio
+async def test_run_lease_reaper_once_skips_paused_batch_jobs(app) -> None:
+    from oms.main import _run_lease_reaper_once
+
+    calls: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(202, json={"accepted": True})
+
+    adapter = WebhookWakeAdapter(
+        provider_name="modal",
+        wake_url="https://demo--oms-wake.modal.run/wake",
+        wake_token="wake-token-reaper-paused-0123456789",
+        transport=httpx.MockTransport(handler),
+    )
+    app.state.wake_coordinator = ServerlessWakeCoordinator(
+        adapter=adapter,
+        sse_broker=app.state.sse_broker,
+        cooldown_seconds=30,
+        offline_threshold_seconds=45,
+    )
+    user, _ = await create_user_in_db(app, email="reaper-paused@example.com", password="UserPass123!@#", role="user")
+    user_ac, user_auth = await login_and_enroll_mfa(app, "reaper-paused@example.com", "UserPass123!@#")
+    try:
+        async with app.state.session_factory() as db:
+            batch = BatchJob(
+                owner_user_id=user.id,
+                workspace_id=user_auth["workspace_id"],
+                name="paused-batch",
+                status="paused",
+                total_items=1,
+            )
+            db.add(batch)
+            await db.flush()
+            db.add(
+                Job(
+                    owner_user_id=user.id,
+                    workspace_id=user_auth["workspace_id"],
+                    batch_job_id=batch.id,
+                    job_type="text2music",
+                    engine_id="ace-step-1.5",
+                    status="queued",
+                    payload_json={},
+                    max_attempts=3,
+                )
+            )
+            await db.commit()
+
+        await _run_lease_reaper_once(app)
+        await asyncio.sleep(0.05)
+        await app.state.wake_coordinator.aclose()
+        assert calls == []
+    finally:
+        await user_ac.aclose()
+
+
+@pytest.mark.asyncio
+async def test_run_lease_reaper_once_skips_wake_when_disabled(app) -> None:
+    from oms.main import _run_lease_reaper_once
+    from oms.serverless import DisabledWakeAdapter
+
+    app.state.wake_coordinator = ServerlessWakeCoordinator(
+        adapter=DisabledWakeAdapter(),
+        sse_broker=app.state.sse_broker,
+    )
+    user, _ = await create_user_in_db(app, email="reaper-off@example.com", password="UserPass123!@#", role="user")
+    user_ac, user_auth = await login_and_enroll_mfa(app, "reaper-off@example.com", "UserPass123!@#")
+    try:
+        async with app.state.session_factory() as db:
+            db.add(
+                Job(
+                    owner_user_id=user.id,
+                    workspace_id=user_auth["workspace_id"],
+                    job_type="text2music",
+                    engine_id="ace-step-1.5",
+                    status="queued",
+                    payload_json={},
+                    max_attempts=3,
+                )
+            )
+            await db.commit()
+
+        reaped = await _run_lease_reaper_once(app)
+        assert reaped == 0
+    finally:
+        await user_ac.aclose()
+
+
+@pytest.mark.asyncio
+async def test_run_lease_reaper_respects_drain_admin_pause_terminal_batches_and_circuit_breaker(app) -> None:
+    from oms.main import _run_lease_reaper_once
+
+    calls: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(202, json={"accepted": True})
+
+    adapter = WebhookWakeAdapter(
+        provider_name="modal",
+        wake_url="https://demo--oms-wake.modal.run/wake",
+        wake_token="wake-token-reaper-cb-0123456789abcd",
+        transport=httpx.MockTransport(handler),
+    )
+    app.state.wake_coordinator = ServerlessWakeCoordinator(
+        adapter=adapter,
+        sse_broker=app.state.sse_broker,
+        cooldown_seconds=5,
+        offline_threshold_seconds=45,
+        reaper_max_consecutive_wakes=2,
+    )
+    user, _ = await create_user_in_db(app, email="reaper-cb@example.com", password="UserPass123!@#", role="user")
+    user_ac, user_auth = await login_and_enroll_mfa(app, "reaper-cb@example.com", "UserPass123!@#")
+    try:
+        # 1. Terminal batch statuses (cancelled, partial_failed) are excluded
+        async with app.state.session_factory() as db:
+            for st in ("cancelled", "partial_failed"):
+                b = BatchJob(
+                    owner_user_id=user.id,
+                    workspace_id=user_auth["workspace_id"],
+                    name=f"batch-{st}",
+                    status=st,
+                    total_items=1,
+                )
+                db.add(b)
+                await db.flush()
+                db.add(
+                    Job(
+                        owner_user_id=user.id,
+                        workspace_id=user_auth["workspace_id"],
+                        batch_job_id=b.id,
+                        job_type="text2music",
+                        engine_id="ace-step-1.5",
+                        status="queued",
+                        payload_json={},
+                        max_attempts=3,
+                    )
+                )
+            await db.commit()
+
+        await _run_lease_reaper_once(app)
+        await asyncio.sleep(0.05)
+        await app.state.wake_coordinator.aclose()
+        assert calls == []
+
+        # 2. Add standalone queued job + draining worker -> skipped
+        async with app.state.session_factory() as db:
+            db.add(
+                Job(
+                    owner_user_id=user.id,
+                    workspace_id=user_auth["workspace_id"],
+                    job_type="text2music",
+                    engine_id="ace-step-1.5",
+                    status="queued",
+                    payload_json={},
+                    max_attempts=3,
+                )
+            )
+            db.add(
+                WorkerHeartbeat(
+                    worker_id="drain-worker-1",
+                    gpu_model="L4",
+                    status="online",
+                    shutdown_requested_at=utcnow(),
+                    last_seen_at=utcnow(),
+                )
+            )
+            await db.commit()
+
+        await _run_lease_reaper_once(app)
+        await asyncio.sleep(0.05)
+        await app.state.wake_coordinator.aclose()
+        assert calls == []
+
+        # 3. Worker goes offline, admin force_stop sets sticky pause -> skipped even after hold expires
+        async with app.state.session_factory() as db:
+            hb = await db.get(WorkerHeartbeat, "drain-worker-1")
+            assert hb is not None
+            await db.delete(hb)
+            await db.commit()
+
+        await app.state.wake_coordinator.force_stop(hold_seconds=0.0, emit_sse=False)
+        await _run_lease_reaper_once(app)
+        await asyncio.sleep(0.05)
+        await app.state.wake_coordinator.aclose()
+        assert calls == []
+
+        # 4. Manual admin wake (force=True) clears sticky pause & counter; circuit breaker caps at 2
+        async with app.state.session_factory() as db:
+            manual = await app.state.wake_coordinator.maybe_wake(db, reason="admin_manual", force=True)
+            assert manual.triggered is True
+            assert len(calls) == 1
+
+            # Two reaper wakes allowed (with backoff/cooldown elapsed)
+            app.state.wake_coordinator._last_wake_monotonic = 0.0
+            app.state.wake_coordinator._reaper_next_allowed_monotonic = 0.0
+            await _run_lease_reaper_once(app)
+            await asyncio.sleep(0.05)
+            await app.state.wake_coordinator.aclose()
+            assert len(calls) == 2
+
+            app.state.wake_coordinator._last_wake_monotonic = 0.0
+            app.state.wake_coordinator._reaper_next_allowed_monotonic = 0.0
+            await _run_lease_reaper_once(app)
+            await asyncio.sleep(0.05)
+            await app.state.wake_coordinator.aclose()
+            assert len(calls) == 3
+
+            # 3rd reaper wake trips circuit breaker even after cooldown/backoff elapse
+            app.state.wake_coordinator._last_wake_monotonic = 0.0
+            app.state.wake_coordinator._reaper_next_allowed_monotonic = 0.0
+            await _run_lease_reaper_once(app)
+            await asyncio.sleep(0.05)
+            await app.state.wake_coordinator.aclose()
+            assert len(calls) == 3
+
+            # Healthy online worker resets circuit breaker
+            db.add(
+                WorkerHeartbeat(
+                    worker_id="recovered-worker-1",
+                    gpu_model="L4",
+                    status="online",
+                    last_seen_at=utcnow(),
+                )
+            )
+            await db.commit()
+            res_online = await app.state.wake_coordinator.maybe_wake_from_reaper(db, job_count=1)
+            assert res_online.status == "already_online"
+            assert app.state.wake_coordinator._reaper_consecutive_wakes == 0
+    finally:
+        await user_ac.aclose()
