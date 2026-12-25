@@ -52,21 +52,27 @@ cd frontend && npx --yes @cyclonedx/cyclonedx-npm --output-file ../sbom/frontend
 ```
 
 ### Model Weight SHA-256 Verification Procedure (`OMS_MODEL_SHA256_MANIFEST`)
-1. After completing the first verified Colab Ultra L4 download (`L5-COLAB-01`), compute SHA-256 digests for every `.safetensors` / checkpoint file inside `/content/oms-model-cache`:
+All worker modes (**Headless Colab Auto-Wake**, **Manual Colab**, **Local CUDA GPU**, and **Modal**) enforce fail-closed SHA-256 manifest verification when loading cached weights:
+1. After completing the first verified weight download (e.g., `L5-COLAB-01`, local SSD cache, or `modal run worker/modal_worker.py::bootstrap_weights`), compute SHA-256 digests for every non-`.lock` weight, tokenizer, and config file inside your cache directory:
    ```bash
    python3 -c '
    import hashlib, json
    from pathlib import Path
-   root = Path("/content/oms-model-cache")
+   root = Path("/path/to/oms-model-cache")
    manifest = {}
-   for p in sorted(root.rglob("*.safetensors")):
-       h = hashlib.sha256()
-       with p.open("rb") as fh:
-           for chunk in iter(lambda: fh.read(1048576), b""):
-               h.update(chunk)
-       manifest[str(p.relative_to(root))] = h.hexdigest()
+   for p in sorted(root.rglob("*")):
+       if p.is_file() and not p.name.endswith(".lock"):
+           h = hashlib.sha256()
+           with p.open("rb") as fh:
+               for chunk in iter(lambda: fh.read(1048576), b""):
+                   h.update(chunk)
+           manifest[str(p.relative_to(root))] = h.hexdigest()
    print(json.dumps(manifest, indent=2))
-   ' > /content/drive/MyDrive/oms_model_cache_isolated/weights.sha256.json
+   ' > /path/outside-cache/model-manifest.json
    ```
-2. Set `OMS_MODEL_SHA256_MANIFEST=/content/drive/MyDrive/oms_model_cache_isolated/weights.sha256.json` in Colab before running Cell 2.
-3. Cell 2 fails closed if any listed weight file is missing, escapes the cache root, or fails SHA-256 verification.
+2. **Where to place `model-manifest.json` (must live outside `cache_root`):**
+   - **Headless Colab Auto-Wake (`COLAB_WEIGHTS_DRIVE_FILE_ID`):** Include `model-manifest.json` at the root of the tar archive AND pin its 64-hex SHA-256 in `COLAB_EXPECTED_MANIFEST_SHA256` on the VPS (with a separate `drive.readonly`-only `COLAB_DRIVE_OAUTH_REFRESH_TOKEN`); `oms_bootstrap.py` verifies that pin before moving it to `/tmp/oms-manifest/model-manifest.json`.
+   - **Manual Colab:** Save to `/content/drive/MyDrive/oms_model_cache_isolated/model-manifest.json` and set `OMS_MODEL_SHA256_MANIFEST` to that path (outside `/content/oms-model-cache`).
+   - **Local CUDA GPU:** Keep outside `OMS_LOCAL_CACHE_DIR` and pass via `OMS_MODEL_SHA256_MANIFEST`.
+   - **Modal:** `bootstrap_weights` stores it automatically in the separate read-only `oms-model-manifest` Volume and prints `OMS_EXPECTED_MANIFEST_SHA256`.
+3. Every worker fails closed if any file is missing, is a symlink, is unlisted in the manifest, or fails SHA-256 verification.

@@ -223,6 +223,10 @@ class ServerlessWakeAdapter(abc.ABC):
     async def wake(self, *, reason: str, job_count: int = 1) -> WakeResult:
         """Dispatch a wake request to the serverless GPU provider."""
 
+    async def stop(self) -> WakeResult:
+        """Optional hard-stop hook to terminate a running serverless GPU runtime."""
+        return WakeResult(triggered=False, status="disabled", provider=self.provider_name)
+
 
 class DisabledWakeAdapter(ServerlessWakeAdapter):
     """No-op wake adapter when serverless auto-wake is disabled."""
@@ -397,6 +401,8 @@ class ServerlessWakeCoordinator:
         self._lock = asyncio.Lock()
         self._reservation_seq: int = 0
         self._active_reservation_id: int | None = None
+        self._stop_epoch: int = 0
+        self._stop_hold_until_monotonic: float | None = None
         self._in_flight_wake: bool = False
         self._last_wake_monotonic: float | None = None
         self._retry_after_monotonic: float | None = None
@@ -435,23 +441,28 @@ class ServerlessWakeCoordinator:
         force: bool,
         user_id: str | None = None,
         min_user_cooldown_seconds: float | None = None,
-    ) -> tuple[WakeStatus | None, int | None]:
+    ) -> tuple[WakeStatus | None, int | None, int]:
         if not self.adapter.enabled:
-            return "disabled", None
+            return "disabled", None, self._stop_epoch
         if not force and await self.has_active_worker(db):
-            return "already_online", None
+            return "already_online", None, self._stop_epoch
         async with self._lock:
             now_mono = time.monotonic()
             if not force:
                 if self._in_flight_wake:
-                    return "coalesced", None
+                    return "coalesced", None, self._stop_epoch
+                if (
+                    self._stop_hold_until_monotonic is not None
+                    and now_mono < self._stop_hold_until_monotonic
+                ):
+                    return "coalesced", None, self._stop_epoch
                 if self._retry_after_monotonic is not None and now_mono < self._retry_after_monotonic:
-                    return "coalesced", None
+                    return "coalesced", None, self._stop_epoch
                 if (
                     self._last_wake_monotonic is not None
                     and (now_mono - self._last_wake_monotonic) < self.cooldown_seconds
                 ):
-                    return "coalesced", None
+                    return "coalesced", None, self._stop_epoch
                 if user_id and min_user_cooldown_seconds and min_user_cooldown_seconds > 0:
                     if len(self._user_wake_monotonic) > 1024:
                         cutoff = now_mono - min_user_cooldown_seconds
@@ -460,26 +471,34 @@ class ServerlessWakeCoordinator:
                             self._user_wake_monotonic.pop(k, None)
                     last_u = self._user_wake_monotonic.get(user_id)
                     if last_u is not None and (now_mono - last_u) < min_user_cooldown_seconds:
-                        return "coalesced", None
+                        return "coalesced", None, self._stop_epoch
             self._reservation_seq += 1
             res_id = self._reservation_seq
+            epoch = self._stop_epoch
             self._active_reservation_id = res_id
             self._last_wake_monotonic = now_mono
             self._in_flight_wake = True
+            self._stop_hold_until_monotonic = None
             if user_id and min_user_cooldown_seconds and min_user_cooldown_seconds > 0:
                 self._user_wake_monotonic[user_id] = now_mono
-            return None, res_id
+            return None, res_id, epoch
 
-    async def _record_wake_success(self, res_id: int | None) -> None:
+    async def _record_wake_success(self, res_id: int | None, epoch: int | None = None) -> None:
         async with self._lock:
-            if res_id is not None and self._active_reservation_id == res_id:
+            eff_epoch = self._stop_epoch if epoch is None else epoch
+            if (
+                eff_epoch == self._stop_epoch
+                and res_id is not None
+                and self._active_reservation_id == res_id
+            ):
                 self._in_flight_wake = False
                 self._consecutive_failures = 0
                 self._retry_after_monotonic = None
 
-    async def _release_cooldown_on_failure(self, res_id: int | None) -> bool:
+    async def _release_cooldown_on_failure(self, res_id: int | None, epoch: int | None = None) -> bool:
         async with self._lock:
-            if res_id is None or self._active_reservation_id != res_id:
+            eff_epoch = self._stop_epoch if epoch is None else epoch
+            if eff_epoch != self._stop_epoch or res_id is None or self._active_reservation_id != res_id:
                 return False
             self._in_flight_wake = False
             self._last_wake_monotonic = None
@@ -502,7 +521,7 @@ class ServerlessWakeCoordinator:
         job_count: int = 1,
         force: bool = False,
     ) -> WakeResult:
-        skip_status, res_id = await self._reserve_wake(db, force=force)
+        skip_status, res_id, epoch = await self._reserve_wake(db, force=force)
         if skip_status is not None:
             return WakeResult(
                 triggered=False,
@@ -513,10 +532,10 @@ class ServerlessWakeCoordinator:
         try:
             result = await self.adapter.wake(reason=reason, job_count=job_count)
         except asyncio.CancelledError:
-            await self._release_cooldown_on_failure(res_id)
+            await self._release_cooldown_on_failure(res_id, epoch)
             raise
         except Exception:
-            if await self._release_cooldown_on_failure(res_id):
+            if await self._release_cooldown_on_failure(res_id, epoch):
                 self._emit_status("offline", "wake_failed", 0)
             logger.exception("serverless_wake_foreground_failed")
             return WakeResult(
@@ -526,10 +545,10 @@ class ServerlessWakeCoordinator:
                 detail="unexpected_error",
             )
         if result.status == "failed":
-            if await self._release_cooldown_on_failure(res_id):
+            if await self._release_cooldown_on_failure(res_id, epoch):
                 self._emit_status("offline", "wake_failed", 0)
         else:
-            await self._record_wake_success(res_id)
+            await self._record_wake_success(res_id, epoch)
         return result
 
     async def maybe_wake_background(
@@ -541,7 +560,7 @@ class ServerlessWakeCoordinator:
         user_id: str | None = None,
         min_user_cooldown_seconds: float | None = None,
     ) -> WakeResult:
-        skip_status, res_id = await self._reserve_wake(
+        skip_status, res_id, epoch = await self._reserve_wake(
             db,
             force=False,
             user_id=user_id,
@@ -559,7 +578,7 @@ class ServerlessWakeCoordinator:
             try:
                 result = await self.adapter.wake(reason=reason, job_count=job_count)
                 if result.status == "failed":
-                    released = await self._release_cooldown_on_failure(res_id)
+                    released = await self._release_cooldown_on_failure(res_id, epoch)
                     logger.warning(
                         "serverless_wake_background_failed_status",
                         extra={"detail": result.detail, "provider": result.provider},
@@ -567,12 +586,12 @@ class ServerlessWakeCoordinator:
                     if released:
                         self._emit_status("offline", "wake_failed", 0)
                 else:
-                    await self._record_wake_success(res_id)
+                    await self._record_wake_success(res_id, epoch)
             except asyncio.CancelledError:
-                await self._release_cooldown_on_failure(res_id)
+                await self._release_cooldown_on_failure(res_id, epoch)
                 raise
             except Exception:
-                if await self._release_cooldown_on_failure(res_id):
+                if await self._release_cooldown_on_failure(res_id, epoch):
                     self._emit_status("offline", "wake_failed", 0)
                 logger.exception("serverless_wake_background_failed")
 
@@ -584,6 +603,42 @@ class ServerlessWakeCoordinator:
             status="dispatched",
             provider=self.adapter.provider_name,
         )
+
+    async def force_stop(self, *, hold_seconds: float = 15.0, emit_sse: bool = True) -> WakeResult:
+        """Cancel pending wake tasks, advance stop epoch, invoke adapter.stop(), and hold non-admin re-wakes."""
+        async with self._lock:
+            self._stop_epoch += 1
+            tasks = list(self._pending_tasks)
+            self._pending_tasks.clear()
+            self._active_reservation_id = None
+            if hold_seconds > 0:
+                self._stop_hold_until_monotonic = time.monotonic() + float(hold_seconds)
+            stop_epoch = self._stop_epoch
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        result = await self.adapter.stop()
+        async with self._lock:
+            if stop_epoch == self._stop_epoch:
+                if result.triggered and result.status != "failed":
+                    self._in_flight_wake = False
+                    self._last_wake_monotonic = None
+                    self._retry_after_monotonic = None
+                    self._consecutive_failures = 0
+                else:
+                    self._in_flight_wake = False
+                    if self.failure_backoff_seconds > 0:
+                        self._consecutive_failures += 1
+                        backoff = min(
+                            float(self.cooldown_seconds),
+                            self.failure_backoff_seconds * (2 ** min(self._consecutive_failures - 1, 6)),
+                        )
+                        self._retry_after_monotonic = time.monotonic() + backoff
+        if emit_sse and result.triggered and result.status != "failed":
+            self._emit_status("offline", "force_stopped", 0)
+        return result
 
     async def aclose(self) -> None:
         if not self._pending_tasks:
@@ -600,6 +655,28 @@ def build_wake_coordinator(settings: Settings, sse_broker: SSEBroker) -> Serverl
     provider = (settings.serverless_provider or "none").strip().lower()
     if provider == "none":
         adapter: ServerlessWakeAdapter = DisabledWakeAdapter()
+    elif provider == "colab":
+        from oms.colab_adapter import ColabWakeAdapter
+
+        adapter = ColabWakeAdapter(
+            client_id=settings.colab_oauth_client_id or "",
+            client_secret=settings.colab_oauth_client_secret or "",
+            refresh_token=settings.colab_oauth_refresh_token or "",
+            public_worker_url=settings.colab_public_worker_url or "",
+            worker_token=settings.worker_bearer_token,
+            worker_id=settings.colab_worker_id,
+            gpu_type=settings.colab_gpu_type,
+            runtime_shape=settings.colab_runtime_shape,
+            runtime_id=settings.colab_runtime_id,
+            idle_shutdown_minutes=settings.default_idle_shutdown_minutes,
+            acestep_commit_sha=settings.colab_acestep_commit_sha,
+            weights_drive_file_id=settings.colab_weights_drive_file_id,
+            drive_refresh_token=settings.colab_drive_oauth_refresh_token,
+            expected_manifest_sha256=settings.colab_expected_manifest_sha256,
+            allow_unverified_weights=settings.colab_allow_unverified_weights,
+            worker_files_dir=settings.colab_worker_files_dir,
+            allow_insecure_localhost=not settings.is_production(),
+        )
     else:
         adapter = WebhookWakeAdapter(
             provider_name=provider,

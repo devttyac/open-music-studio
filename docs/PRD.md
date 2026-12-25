@@ -26,7 +26,7 @@ Open Music Studio delivers a self-hosted, Suno-parity AI music workstation backe
 The system separates permanent control-plane hosting from stateless on-demand GPU compute:
 
 1. **Always-On Control Plane (Docker Compose on a VPS):** Runs the FastAPI web/API server, persistent local-disk audio/waveform storage, SQLite WAL database (swappable to PostgreSQL via `DATABASE_URL`), Nginx TLS reverse proxy, and a scoped Tailscale sidecar (`tag:open-music-studio`).
-2. **Stateless On-Demand GPU Worker (Google Colab Ultra — L4 24 GB / A100):** Connects outbound over HTTPS to `/api/worker/*` using a bearer token. Executes pinned open-source **ACE-Step 1.5** (`text2music`, `cover`, `repaint`, `extend`) and **Demucs (`htdemucs`)** 4-stem separation, streams heartbeats and artifacts back to the VPS, caches model weights on Google Drive, and automatically releases the GPU runtime after configurable idle periods to prevent Compute Unit (CU) waste.
+2. **Stateless On-Demand GPU Worker (4 interchangeable modes — Headless Colab API Auto-Wake, Manual Colab Notebook, Local CUDA GPU, or Modal / Custom Webhook):** Connects outbound over HTTPS to `/api/worker/*` using a bearer token. Executes pinned open-source **ACE-Step 1.5** (`text2music`, `cover`, `repaint`, `extend`) and **Demucs (`htdemucs`)** 4-stem separation, streams heartbeats and artifacts back to the VPS, caches model weights on local SSD / Modal Volumes / optional single-file Google Drive archive, and automatically releases cloud GPU runtimes after configurable idle periods to prevent Compute Unit (CU) or dollar waste.
 3. **Swappable Engine Contract:** Job payloads and worker adapters isolate model-specific parameters behind a versioned engine interface (`engine_id`), enabling Phase 3 backends such as **YuE2-3B** and local **Apple Silicon MLX** workers without changing the web UI or database schema.
 
 ### 1.3 Target Personas
@@ -152,7 +152,7 @@ To protect Google Colab Compute Units (CU), the VPS and worker enforce active ru
 **Acceptance Criteria:**
 - `AC-FR09-1`: Top Bar GPU capsule transitions accurately across `Offline`, `Online (Idle — Auto-off in MM:SS)`, `Busy (Job ID)`, and `Draining`.
 - `AC-FR09-2`: Clicking **Shut Down GPU** transitions the worker to `draining`; once active work finishes, the worker receives `command = "shutdown"` on its next poll/heartbeat and invokes `runtime.unassign()`.
-- `AC-FR09-3`: When no heartbeat arrives for `> 45 s`, the VPS marks the worker `offline` and surfaces a clear "Start Colab Worker" banner with copyable status link.
+- `AC-FR09-3`: When no heartbeat arrives for `> 45 s`, the VPS marks the worker `offline` (or `waking` while serverless auto-wake is active) and surfaces either the live `Waking GPU…` status (`SERVERLESS_PROVIDER=colab|modal|webhook`) or a clear manual worker-start prompt (`SERVERLESS_PROVIDER=none`). Admins can also invoke `POST /api/worker-control/shutdown?force=true` to issue a hard-stop (`DELETE /v1beta/runtimes/{id}` on Headless Colab).
 
 ---
 

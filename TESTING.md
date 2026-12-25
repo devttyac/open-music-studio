@@ -105,7 +105,7 @@ Before any checkpoint merge or v1.0 release tag:
 
 Mocked worker tests in L3/L4 prove VPS protocol correctness but **cannot** certify real GPU inference, CUDA memory fit, or Google Colab runtime teardown. Before tagging v1.0, execute and record evidence for every item below on a live **Google Colab Ultra L4 (24 GB)** runtime:
 
-- [ ] **`L5-COLAB-01` (Resolves `CLAIM-01`, `CLAIM-03`):** Install pinned ACE-Step 1.5 and pinned Demucs (`htdemucs`) cleanly in Colab L4 runtime with zero dependency conflict; cache weights to Google Drive and confirm warm restart skips full weight download.
+- [ ] **`L5-COLAB-01` (Resolves `CLAIM-01`, `CLAIM-03`):** Install pinned ACE-Step 1.5 and pinned Demucs (`htdemucs`) cleanly in Colab L4 runtime with zero dependency conflict; verify either direct Hugging Face NVMe SSD download or single-file Drive archive (`COLAB_WEIGHTS_DRIVE_FILE_ID`) + `model-manifest.json` verification.
 - [ ] **`L5-COLAB-02` (Resolves `CLAIM-02`):** Execute all four ACE-Step 1.5 task types end-to-end from the VPS UI through the live L4 worker:
   - `text2music` (`Simple` mode using built-in Qwen LM planner, zero external LLM keys)
   - `text2music` (`Custom` mode with `[Verse]`/`[Chorus]` + Exclude Styles + Seed)
@@ -113,4 +113,4 @@ Mocked worker tests in L3/L4 prove VPS protocol correctness but **cannot** certi
   - `repaint` (`Studio` Replace Section `[start, end]`) & `extend`
   - Record peak VRAM (`< 24 GB` without OOM), `gpu_infer_ms`, and audible audio quality check.
 - [ ] **`L5-COLAB-03` (Resolves `CLAIM-03`):** Run Demucs `htdemucs` 4-stem split immediately after an ACE-Step 1.5 job on the same L4 runtime; verify clean VRAM unload/reload (`torch.cuda.empty_cache()`), all 4 WAV stems uploaded, and synchronized playback in macOS Safari + Chromium.
-- [ ] **`L5-COLAB-04` (Resolves `CLAIM-04`):** Verify both (a) idle auto-shutdown after configured timeout (tested with `DEFAULT_IDLE_SHUTDOWN_MINUTES=2`) and (b) manual Top Bar **Shut Down GPU** drain cleanly upload the in-flight track and terminate the Colab runtime via `google.colab.runtime.unassign()`.
+- [ ] **`L5-COLAB-04` (Resolves `CLAIM-04`):** Verify (a) Headless Colab Auto-Wake (`POST /v1beta/runtimes` + bootstrap upload + SSE `waking` → `online`), (b) idle auto-shutdown after configured timeout (tested with `DEFAULT_IDLE_SHUTDOWN_MINUTES=2`), and (c) both graceful Top Bar **Shut Down GPU** drain (`google.colab.runtime.unassign()`) and admin hard-stop `?force=true` (`DELETE /v1beta/runtimes/{id}`).

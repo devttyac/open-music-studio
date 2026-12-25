@@ -37,6 +37,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     OMS_STATIC_DIR=/app/static \
     WIKI_ROOT=/app/docs/wiki \
+    COLAB_WORKER_FILES_DIR=/app/worker \
     STORAGE_ROOT=/app/storage
 
 RUN apt-get update && \
@@ -50,6 +51,7 @@ WORKDIR /app
 
 COPY backend/ /app/backend/
 COPY docs/wiki/ /app/docs/wiki/
+COPY worker/oms_worker.py worker/requirements-gpu.txt worker/requirements-gpu-py313.txt /app/worker/
 
 RUN if [ -f /app/backend/pyproject.toml ]; then \
       pip install --no-cache-dir /app/backend; \
@@ -60,7 +62,9 @@ RUN if [ -f /app/backend/pyproject.toml ]; then \
 COPY --from=frontend-builder /out/dist /app/static
 
 RUN mkdir -p /app/data /app/storage && \
-    chown -R oms:oms /app
+    chown -R root:oms /app && \
+    chmod -R a-w /app/backend /app/worker /app/static /app/docs && \
+    chown -R oms:oms /app/data /app/storage
 
 ENV PYTHONPATH=/app/backend/src:/app/backend
 

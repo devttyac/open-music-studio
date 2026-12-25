@@ -1,6 +1,6 @@
 # Open Music Studio — Operations & Deployment Guide
 
-This guide covers self-hosting the Open Music Studio control plane on a Linux VPS with Docker Compose, isolating studio users via a scoped userspace Tailscale sidecar, exposing `/api/worker/*` safely over public HTTPS, encrypting stored media at rest, and operating the Google Colab Ultra GPU worker.
+This guide covers self-hosting the Open Music Studio control plane on a Linux VPS with Docker Compose, isolating studio users via a scoped userspace Tailscale sidecar, exposing `/api/worker/*` safely over public HTTPS, encrypting stored media at rest, and operating all supported GPU worker modes (Headless Colab Auto-Wake, Manual Colab Notebook, Local CUDA GPU, and Modal / Custom Webhook).
 
 ---
 
@@ -9,13 +9,14 @@ This guide covers self-hosting the Open Music Studio control plane on a Linux VP
 Open Music Studio separates **always-on control & storage** from **on-demand GPU compute**:
 
 - **VPS Control Plane (`docker-compose.yml`):**
-  - `app`: FastAPI web/API backend (`python:3.12.9-slim-bookworm`, non-root `oms` UID `1000`, `read_only: true`, `cap_drop: [ALL]`), SQLite WAL database (or optional PostgreSQL via `DATABASE_URL`), persistent local-disk media storage (`STORAGE_ROOT`), `ffmpeg` normalization pipeline, lease reaper, and housekeeping scheduler.
+  - `app`: FastAPI web/API backend (`python:3.12.9-slim-bookworm`, non-root `oms` UID `1000`, `read_only: true`, `cap_drop: [ALL]`), SQLite WAL database (or optional PostgreSQL via `DATABASE_URL`), persistent local-disk media storage (`STORAGE_ROOT`), `ffmpeg` normalization pipeline, lease reaper, housekeeping scheduler, and the provider-agnostic `ServerlessWakeCoordinator`. The image bundles `worker/oms_worker.py` and the hash-locked GPU requirement files under `/app/worker/` so Headless Colab Auto-Wake can upload the exact pinned worker version directly.
   - `nginx`: Unprivileged dual-listener TLS reverse proxy (`nginxinc/nginx-unprivileged:1.27.4-alpine`, `cap_drop: [ALL]`, `read_only: true`). Public HTTPS (`443 -> 8443`, `PUBLIC_WORKER_DOMAIN`) allows **only** `/api/worker/*` (`client_max_body_size 160M`) and returns HTTP `404` for every other path. The private Tailscale listener (`:8080`) serves the Studio UI, `/api/*`, and authenticated/loopback `/metrics`.
   - `tailscale`: Scoped userspace sidecar (`tailscale/tailscale:v1.82.0`, `TS_USERSPACE=true`, `cap_drop: [ALL]`, zero `CAP_SYS_MODULE`) tagged `tag:open-music-studio` so invited users access Open Music Studio over HTTPS without reaching VPS SSH, local LAN subnets, or other tailnet machines.
-- **Stateless GPU Worker (Google Colab Ultra — L4 24 GB or A100):**
-  - Connects outbound over HTTPS to `https://<PUBLIC_WORKER_DOMAIN>/api/worker/*` with `OMS_WORKER_TOKEN`.
-  - Optionally caches model weights in an isolated Google Drive subdirectory (`/content/drive/MyDrive/oms_model_cache_isolated`) or ephemeral local SSD.
-  - Releases the GPU runtime automatically via `google.colab.runtime.unassign()` after idle timeout, hard CU/wall-clock cap, or operator **Shut Down GPU**.
+- **Stateless GPU Worker (4 interchangeable modes — all speak the exact same outbound HTTPS `/api/worker/*` protocol):**
+  1. **Headless Google Colab Auto-Wake (`SERVERLESS_PROVIDER=colab`, Section 5a):** Recommended for Google Colab Pro / Pro+ / Ultra subscribers. When a job is queued, the VPS calls the official Colab API (`colaboratory.googleapis.com/v1beta`) to boot a GPU runtime, uploads `oms_worker.py` over the Jupyter Contents API, launches it via WSS with a `0600` ephemeral env file, and deletes the runtime on idle or admin hard-stop (`?force=true`).
+  2. **Manual Google Colab Notebook (`SERVERLESS_PROVIDER=none`, Section 5b):** Open `worker/colab_worker.ipynb` in a browser and run Cells 1–4 manually using Colab Secrets.
+  3. **Local NVIDIA CUDA GPU (`SERVERLESS_PROVIDER=none`, Section 5c):** Run `worker/oms_worker.py --engine gpu` on your own Linux or Windows/WSL2 machine with persistent local SSD model cache (no Google Drive needed).
+  4. **Serverless Modal / Custom Webhook (`SERVERLESS_PROVIDER=modal|webhook`, Section 5d):** Signed HTTPS webhook wakes a 0-idle cloud GPU container (`worker/modal_worker.py` or compatible endpoint).
 
 ---
 
@@ -102,10 +103,59 @@ Never grant invited studio users broad access to your VPS host or personal tailn
 
 ---
 
-## 5. Starting & Managing the Google Colab Ultra Worker
+## 5a. Headless Google Colab Auto-Wake (`SERVERLESS_PROVIDER=colab` — Recommended for Colab Pro / Ultra)
+
+Instead of opening a browser tab and clicking "Run all" before every session, Open Music Studio can automatically provision and tear down a Google Colab GPU runtime using your existing Colab subscription Compute Units (CU) via Google's official Colab API (`https://colaboratory.googleapis.com/v1beta`).
+
+- **How it works:** When a job or batch is queued and no worker heartbeat is online, the VPS exchanges `COLAB_OAUTH_REFRESH_TOKEN` at `oauth2.googleapis.com/token`, reuses or creates a single deterministic runtime (`COLAB_RUNTIME_ID`, default `oms-worker`), validates the returned Jupyter `connectionInfo.url` against an HTTPS Google host allowlist, uploads the bundled `oms_worker.py` + hash-locked requirements from `/app/worker/`, writes secrets into a `0600` temp file (deleted immediately on boot), and starts the worker headlessly. When idle past `DEFAULT_IDLE_SHUTDOWN_MINUTES`, the worker unassigns the runtime automatically so CUs stop burning.
+- **Cold-start expectation:** Expect ~2–4 minutes on the first track of a session while the fresh Colab VM installs packages and loads model weights (the Studio top bar shows `Waking GPU…`). Subsequent tracks while the runtime is warm start immediately.
+
+### One-Time Google Cloud OAuth Setup (Long-Lived Refresh Token)
+1. Open the [Google Cloud Console](https://console.cloud.google.com/), create or select a dedicated personal project, and enable the **Colab API** (`colaboratory.googleapis.com`). *(If you plan to use the optional single-file Drive archive below, also enable the **Google Drive API**.)*
+2. Under **APIs & Services → OAuth consent screen**:
+   - Configure the consent screen for your account.
+   - **Important (avoids 7-day token expiry):** Switch the Publishing Status from **Testing** to **In Production** (or **Internal** if using Google Workspace). Personal OAuth apps left in *Testing* mode automatically expire refresh tokens every 7 days.
+3. Under **APIs & Services → Credentials → Create Credentials → OAuth client ID**, create a **Desktop app** client and copy the **Client ID** and **Client Secret**.
+4. Run a one-time OAuth authorization locally on your workstation requesting `access_type=offline` and `prompt=consent` with scope `https://www.googleapis.com/auth/colaboratory` (add `https://www.googleapis.com/auth/drive.readonly` **only** if using `COLAB_WEIGHTS_DRIVE_FILE_ID`). Never paste your client secret or refresh token into chat logs or commit them to git.
+5. Add these variables to your VPS Dockge `.env` (`chmod 600 .env`) and restart the `app` container:
+   ```bash
+   SERVERLESS_PROVIDER=colab
+   SERVERLESS_WAKE_COOLDOWN_SECONDS=30
+   COLAB_OAUTH_CLIENT_ID="<your-client-id>"
+   COLAB_OAUTH_CLIENT_SECRET="<your-client-secret>"
+   COLAB_OAUTH_REFRESH_TOKEN="<your-refresh-token>"
+   COLAB_PUBLIC_WORKER_URL="https://<PUBLIC_WORKER_DOMAIN>"
+   COLAB_GPU_TYPE=L4
+   COLAB_RUNTIME_SHAPE=SHAPE_STANDARD
+   COLAB_RUNTIME_ID=oms-worker
+   COLAB_WORKER_ID=colab-auto-1
+   # Verified Drive archive mode (recommended, fail-closed):
+   COLAB_WEIGHTS_DRIVE_FILE_ID="<file-id>"
+   COLAB_DRIVE_OAUTH_REFRESH_TOKEN="<separate-drive-readonly-refresh-token>"
+   COLAB_EXPECTED_MANIFEST_SHA256="<64-hex-sha256-of-model-manifest.json>"
+   # OR set true ONLY for initial first-time Hugging Face download before pinning a manifest:
+   COLAB_ALLOW_UNVERIFIED_WEIGHTS=false
+   ```
+
+### Model Weight Caching & Fail-Closed Manifest Check
+- **Verified Drive archive (recommended, fail-closed):** Place a single tar archive of your verified model cache with `model-manifest.json` at its root in a dedicated folder on Google Drive. Supply a **separate `drive.readonly`-only** refresh token (`COLAB_DRIVE_OAUTH_REFRESH_TOKEN` — so the control-plane `colaboratory` token never enters the GPU VM) and pin `COLAB_EXPECTED_MANIFEST_SHA256` to the exact 64-hex SHA-256 of `model-manifest.json`. The bootstrapper downloads with strict HTTPS/Google-host redirect guards (stripping `Authorization` cross-origin and rejecting HTML interstitials), enforces tar member/size/total-byte bounds, verifies the manifest hash before relocating it to `/tmp/oms-manifest/model-manifest.json`, and swaps into `/tmp/oms-model-cache`.
+- **Direct Hugging Face boot (initial setup only):** Leave `COLAB_WEIGHTS_DRIVE_FILE_ID` blank and explicitly set `COLAB_ALLOW_UNVERIFIED_WEIGHTS=true` only while downloading weights and generating your pinned `model-manifest.json`. Once pinned, switch back to `COLAB_ALLOW_UNVERIFIED_WEIGHTS=false` with the verified Drive archive.
+- **Commit SHA pin:** `OMS_ACESTEP_COMMIT_SHA` (or `COLAB_ACESTEP_COMMIT_SHA`) sets the exact 40-char ACE-Step 1.5 commit SHA enforced during bootstrap.
+- **Fail-closed verification:** `oms_worker.py` verifies `OMS_MODEL_SHA256_MANIFEST` and rejects unverified weights unless explicitly opted in. See `docs/SBOM-ML-BOM.md` Section 4 for generating your SHA-256 manifest.
+
+### Manual Wake & Hard-Stop Controls (Admin)
+- **Manual Wake:** `POST /api/worker-control/wake` (admin-only, audited as `worker.wake_requested`).
+- **Graceful Drain:** Top Bar **Drain & Shut Down GPU** (`POST /api/worker-control/shutdown`) lets any in-flight job finish before calling `google.colab.runtime.unassign()`.
+- **Immediate Hard-Stop:** `POST /api/worker-control/shutdown?force=true` or `POST /api/admin/worker/shutdown?force=true` calls `DELETE /v1beta/runtimes/{COLAB_RUNTIME_ID}` immediately — useful if a runtime stalls during boot or appears hung. Calling either route with no online worker row also triggers `DELETE /v1beta/runtimes/{COLAB_RUNTIME_ID}` when `SERVERLESS_PROVIDER=colab`.
+
+---
+
+## 5b. Manual Google Colab Notebook (`worker/colab_worker.ipynb`)
+
+If you prefer running Colab interactively with `SERVERLESS_PROVIDER=none`:
 
 1. Open `worker/colab_worker.ipynb` in Google Colab and select an **L4 (24 GB)** or **A100** runtime.
-2. In Cell 1, decide whether to mount an isolated Google Drive cache (`USE_DRIVE_CACHE = True`, scoped strictly to `/content/drive/MyDrive/oms_model_cache_isolated`) or keep `USE_DRIVE_CACHE = False` for ephemeral SSD only. **Do not mount a personal Google Drive containing sensitive files.**
+2. In Cell 1, decide whether to mount an isolated Google Drive cache (`USE_DRIVE_CACHE = True`, scoped strictly to `/content/drive/MyDrive/oms_model_cache_isolated`) or keep `USE_DRIVE_CACHE = False` for ephemeral SSD only. **Do not mount a personal Google Drive containing sensitive files.** *(For headless operation with narrower Drive access, prefer Section 5a above.)*
 3. Cell 1 sets `TORCH_FORCE_WEIGHTS_ONLY_LOAD=1` before importing PyTorch; Cell 2 enforces fail-closed 40-character commit SHA pinning (`OMS_ACESTEP_COMMIT_SHA=2e59c9d00d62c86ddb3d3b779203a20663f001f7`), automatically selects the matching hash-locked dependency file (`worker/requirements-gpu.txt` for Python 3.12 or `worker/requirements-gpu-py313.txt` for Python 3.13 / Colab), and imports the canonical `verify_model_weight_manifest` from `oms_worker.py` (rejecting cache symlinks and any unlisted non-.lock files, and **failing closed** if `OMS_MODEL_SHA256_MANIFEST` is unset; set `OMS_ALLOW_UNVERIFIED_WEIGHTS=true` only during initial weight download before generating your SHA-256 manifest).
 4. Supply `OMS_WORKER_URL=https://<PUBLIC_WORKER_DOMAIN>` and `OMS_WORKER_TOKEN` via **Colab Secrets** (never hardcode tokens in notebook cells).
 5. Start Cell 4. Confirm the Top Bar GPU pill turns sage-green (`GPU Ready`).
@@ -116,9 +166,9 @@ Never grant invited studio users broad access to your VPS host or personal tailn
 
 ---
 
-## 5b. Running the Model Locally (Without Google Colab)
+## 5c. Running the Model Locally (Without Google Colab)
 
-You can run the exact same stateless worker on your own Linux or Windows/WSL2 machine with an NVIDIA CUDA GPU instead of Google Colab.
+You can run the exact same stateless worker on your own Linux or Windows/WSL2 machine with an NVIDIA CUDA GPU instead of Google Colab (`SERVERLESS_PROVIDER=none`). **No Google Drive or cloud account is required** — model weights stay on your local SSD (`OMS_LOCAL_CACHE_DIR`).
 
 ### Hardware & System Requirements
 - **GPU:** NVIDIA CUDA GPU with **12–16 GB VRAM minimum** recommended (**24 GB** ideal for longer tracks). ACE-Step 1.5 and Demucs (`htdemucs`) automatically unload sequentially between jobs to fit on a single GPU.
@@ -162,7 +212,7 @@ You can run the exact same stateless worker on your own Linux or Windows/WSL2 ma
 
 ---
 
-## 5c. Serverless 0-Idle GPU Worker (Modal / Custom Webhook)
+## 5d. Serverless 0-Idle GPU Worker (Modal / Custom Webhook)
 
 Instead of manually starting a Google Colab notebook before each session, Open Music Studio can automatically wake a serverless GPU worker when a job or batch is enqueued and scale back to **0 GPUs (\$0/hr)** once idle. The backend uses a provider-agnostic HTTPS webhook interface (`backend/oms/serverless.py`), with **Modal** shipped as the first built-in adapter (`worker/modal_worker.py`). Existing Colab and local GPU workers continue to work unchanged.
 
