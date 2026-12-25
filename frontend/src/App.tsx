@@ -164,7 +164,13 @@ export const App: React.FC = () => {
       if (statsRes) {
         const primaryWorker =
           statsRes.workers.find((w) => w.status !== 'offline') || statsRes.workers[0] || null;
-        setWorker(primaryWorker);
+        if (primaryWorker && primaryWorker.status !== 'offline') {
+          setWorker(primaryWorker);
+        } else {
+          setWorker((prev) =>
+            prev?.status === 'waking' || prev?.status === 'wake_failed' ? prev : primaryWorker,
+          );
+        }
       }
       setCurrentTrack((prev) => {
         if (!prev) return prev;
@@ -231,30 +237,44 @@ export const App: React.FC = () => {
       },
       onWorkerStatus: (payload) => {
         const evt = payload as { status?: string; provider?: string } | undefined;
+        const makePendingWorker = (
+          prev: WorkerTelemetry | null,
+          nextStatus: 'waking' | 'wake_failed',
+        ): WorkerTelemetry => ({
+          worker_id: prev?.worker_id || `${evt?.provider || 'serverless'}-pending`,
+          gpu_model: prev?.gpu_model || 'L4',
+          status: nextStatus,
+          busy: false,
+          active_job_id: null,
+          vram_used_mb: prev?.vram_used_mb || 0,
+          vram_total_mb: prev?.vram_total_mb || 0,
+          uptime_sec: 0,
+          idle_sec: 0,
+          idle_shutdown_minutes: prev?.idle_shutdown_minutes || 1,
+          auto_shutdown_remaining_sec: 0,
+          estimated_cu_session: prev?.estimated_cu_session || 0,
+          shutdown_requested: false,
+          last_seen_at: new Date().toISOString(),
+        });
         if (evt?.status === 'waking') {
-          setWorker((prev) => ({
-            worker_id: prev?.worker_id || `${evt.provider || 'serverless'}-pending`,
-            gpu_model: prev?.gpu_model || 'L4',
-            status: 'waking',
-            busy: false,
-            active_job_id: null,
-            vram_used_mb: prev?.vram_used_mb || 0,
-            vram_total_mb: prev?.vram_total_mb || 0,
-            uptime_sec: 0,
-            idle_sec: 0,
-            idle_shutdown_minutes: prev?.idle_shutdown_minutes || 1,
-            auto_shutdown_remaining_sec: 0,
-            estimated_cu_session: prev?.estimated_cu_session || 0,
-            shutdown_requested: false,
-            last_seen_at: new Date().toISOString(),
-          }));
+          setWorker((prev) => makePendingWorker(prev, 'waking'));
+          return;
+        }
+        if (evt?.status === 'wake_failed') {
+          setWorker((prev) => makePendingWorker(prev, 'wake_failed'));
           return;
         }
         api.stats
           .me()
           .then((s) => {
             const w = s.workers.find((x) => x.status !== 'offline') || s.workers[0] || null;
-            setWorker(w);
+            if (w && w.status !== 'offline') {
+              setWorker(w);
+            } else {
+              setWorker((prev) =>
+                prev?.status === 'waking' || prev?.status === 'wake_failed' ? prev : w,
+              );
+            }
           })
           .catch(() => undefined);
       },
@@ -270,7 +290,13 @@ export const App: React.FC = () => {
         .me()
         .then((s) => {
           const w = s.workers.find((x) => x.status !== 'offline') || s.workers[0] || null;
-          setWorker(w);
+          if (w && w.status !== 'offline') {
+            setWorker(w);
+          } else {
+            setWorker((prev) =>
+              prev?.status === 'waking' || prev?.status === 'wake_failed' ? prev : w,
+            );
+          }
         })
         .catch(() => undefined);
     }, 20_000);
@@ -574,6 +600,9 @@ export const App: React.FC = () => {
         onSelectWorkspace={setActiveWorkspaceId}
         onCreateWorkspace={handleCreateWorkspace}
         worker={worker}
+        onDismissWakeError={() => {
+          setWorker((prev) => (prev?.status === 'wake_failed' ? null : prev));
+        }}
         sseConnected={sseConnected}
         onShutdownGpu={handleShutdownGpu}
         themePref={themePref}

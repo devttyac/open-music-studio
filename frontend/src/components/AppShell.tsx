@@ -49,6 +49,7 @@ export interface AppShellProps {
   onSelectWorkspace: (workspaceId: string) => void;
   onCreateWorkspace: (name: string) => Promise<void>;
   worker: WorkerTelemetry | null;
+  onDismissWakeError?: () => void;
   sseConnected: boolean;
   onShutdownGpu: () => Promise<void>;
   themePref: ThemePreference;
@@ -84,6 +85,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   onSelectWorkspace,
   onCreateWorkspace,
   worker,
+  onDismissWakeError,
   sseConnected,
   onShutdownGpu,
   themePref,
@@ -146,11 +148,16 @@ export const AppShell: React.FC<AppShellProps> = ({
         ? 'gpu-pill is-busy'
         : workerStatus === 'draining' || workerStatus === 'waking'
           ? 'gpu-pill is-draining'
-          : 'gpu-pill';
+          : workerStatus === 'wake_failed'
+            ? 'gpu-pill is-offline'
+            : 'gpu-pill';
 
   const gpuPillLabel = (() => {
     if (workerStatus === 'waking') {
-      return 'Waking GPU…';
+      return 'Starting GPU…';
+    }
+    if (workerStatus === 'wake_failed') {
+      return 'GPU Wake Failed';
     }
     if (!worker || workerStatus === 'offline') {
       return 'GPU Offline';
@@ -351,7 +358,12 @@ export const AppShell: React.FC<AppShellProps> = ({
               <button
                 type="button"
                 className="btn btn-sm btn-tint-accent"
-                disabled={workerStatus === 'offline' || workerStatus === 'draining' || workerStatus === 'waking'}
+                disabled={
+                  workerStatus === 'offline' ||
+                  workerStatus === 'draining' ||
+                  workerStatus === 'waking' ||
+                  workerStatus === 'wake_failed'
+                }
                 onClick={() => setShutdownDialogOpen(true)}
               >
                 <Power size={13} />
@@ -434,7 +446,70 @@ export const AppShell: React.FC<AppShellProps> = ({
           </div>
         </header>
 
-        <main className="main-stage">{children}</main>
+        <main className="main-stage">
+          {workerStatus === 'waking' && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="gpu-waking-banner"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 10,
+                padding: '10px 14px',
+                marginBottom: 14,
+                borderRadius: 10,
+                border: '1px solid var(--border)',
+                background: 'var(--bg-elevated)',
+                fontSize: 13,
+              }}
+            >
+              <span className="status-dot" aria-hidden="true" style={{ background: 'var(--accent)' }} />
+              <span>
+                <strong>Starting cloud GPU runtime…</strong> First track takes about 2–4 minutes while packages and model weights load. Your job is queued and will start automatically.
+              </span>
+            </div>
+          )}
+          {workerStatus === 'wake_failed' && (
+            <div
+              role="alert"
+              aria-live="assertive"
+              data-testid="gpu-wake-failed-banner"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                padding: '10px 14px',
+                marginBottom: 14,
+                borderRadius: 10,
+                border: '1px solid var(--danger)',
+                background: 'var(--bg-elevated)',
+                color: 'var(--danger)',
+                fontSize: 13,
+              }}
+            >
+              <span>
+                <strong>Cloud GPU auto-wake failed.</strong>{' '}
+                {user.role === 'admin'
+                  ? 'Check open-music-studio-app server logs or Colab OAuth settings, then try submitting again.'
+                  : 'The cloud GPU is temporarily unavailable. Please try again later or contact your studio admin.'}
+              </span>
+              {onDismissWakeError && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  aria-label="Dismiss GPU wake error"
+                  onClick={onDismissWakeError}
+                >
+                  <X size={14} />
+                  <span>Dismiss</span>
+                </button>
+              )}
+            </div>
+          )}
+          {children}
+        </main>
       </div>
 
       {/* STICKY BOTTOM AUDIO PLAYER */}

@@ -74,6 +74,19 @@ def _is_public_global_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) ->
     )
 
 
+_SAFE_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def _sanitize_error_code(value: object, default: str = "wake_failed") -> str:
+    """Restrict log/telemetry error codes to a safe single-line identifier allowlist."""
+    if not isinstance(value, str):
+        return default
+    cleaned = value.strip()
+    if not cleaned or not _SAFE_ERROR_CODE_RE.fullmatch(cleaned):
+        return default
+    return cleaned
+
+
 def _scrub_secret(value: str, secret: str) -> str:
     if not secret:
         return value
@@ -195,7 +208,8 @@ def _build_pinned_request_target(wake_url: str, pinned_ip: str) -> tuple[str, st
     else:
         ascii_host = host.encode("idna").decode("ascii")
         host_header = f"{ascii_host}:{port}" if port else ascii_host
-        extensions = {"sni_hostname": ascii_host.encode("ascii")} if scheme == "https" else {}
+        # anyio.streams.tls.TLSStream.wrap passes sni_hostname to idna2008_resolve(), which expects str.
+        extensions = {"sni_hostname": ascii_host} if scheme == "https" else {}
 
     ip_netloc = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
     netloc = f"{ip_netloc}:{port}" if port else ip_netloc
@@ -429,7 +443,7 @@ class ServerlessWakeCoordinator:
             {
                 "status": status,
                 "provider": self.adapter.provider_name,
-                "reason": reason,
+                "reason": _sanitize_error_code(reason, "unknown"),
                 "queued_jobs": max(0, int(job_count)),
             },
         )
@@ -536,7 +550,7 @@ class ServerlessWakeCoordinator:
             raise
         except Exception:
             if await self._release_cooldown_on_failure(res_id, epoch):
-                self._emit_status("offline", "wake_failed", 0)
+                self._emit_status("wake_failed", "wake_failed", 0)
             logger.exception("serverless_wake_foreground_failed")
             return WakeResult(
                 triggered=False,
@@ -546,7 +560,7 @@ class ServerlessWakeCoordinator:
             )
         if result.status == "failed":
             if await self._release_cooldown_on_failure(res_id, epoch):
-                self._emit_status("offline", "wake_failed", 0)
+                self._emit_status("wake_failed", "wake_failed", 0)
         else:
             await self._record_wake_success(res_id, epoch)
         return result
@@ -579,12 +593,15 @@ class ServerlessWakeCoordinator:
                 result = await self.adapter.wake(reason=reason, job_count=job_count)
                 if result.status == "failed":
                     released = await self._release_cooldown_on_failure(res_id, epoch)
+                    safe_detail = _sanitize_error_code(result.detail, "wake_failed")
                     logger.warning(
-                        "serverless_wake_background_failed_status",
-                        extra={"detail": result.detail, "provider": result.provider},
+                        "serverless_wake_background_failed_status: %s (provider=%s)",
+                        safe_detail,
+                        _sanitize_error_code(result.provider, "unknown"),
+                        extra={"detail": safe_detail, "provider": result.provider},
                     )
                     if released:
-                        self._emit_status("offline", "wake_failed", 0)
+                        self._emit_status("wake_failed", "wake_failed", 0)
                 else:
                     await self._record_wake_success(res_id, epoch)
             except asyncio.CancelledError:
@@ -592,7 +609,7 @@ class ServerlessWakeCoordinator:
                 raise
             except Exception:
                 if await self._release_cooldown_on_failure(res_id, epoch):
-                    self._emit_status("offline", "wake_failed", 0)
+                    self._emit_status("wake_failed", "wake_failed", 0)
                 logger.exception("serverless_wake_background_failed")
 
         task = asyncio.create_task(_dispatch())

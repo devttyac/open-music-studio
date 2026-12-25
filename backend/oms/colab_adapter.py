@@ -27,8 +27,13 @@ from oms.serverless import (
     WakeResult,
     _build_pinned_request_target,
     _resolve_and_verify_public_host,
+    _sanitize_error_code,
     validate_serverless_wake_url,
 )
+
+
+class _ColabErrorCode(RuntimeError):
+    """Internal adapter error carrying a fixed, log-safe error code."""
 
 logger = logging.getLogger("oms.colab_adapter")
 
@@ -596,7 +601,7 @@ async def _default_ws_launcher(ws_url: str, proxy_token: str, code: str) -> None
                 and frame.get("header", {}).get("msg_type") == "execute_reply"
             ):
                 if frame.get("content", {}).get("status") != "ok":
-                    raise RuntimeError("Colab kernel execute_reply reported error")
+                    raise _ColabErrorCode("colab_kernel_execute_error")
                 return
 
 
@@ -733,11 +738,11 @@ class ColabWakeAdapter(ServerlessWakeAdapter):
             timeout=15.0,
         ) as resp:
             if resp.status_code != 200:
-                raise RuntimeError(f"oauth_refresh_http_{resp.status_code}")
+                raise _ColabErrorCode(f"oauth_refresh_http_{resp.status_code}")
             data = await self._read_json_capped(resp)
         token = str(data.get("access_token") or "").strip()
         if not token:
-            raise RuntimeError("oauth_refresh_missing_token")
+            raise _ColabErrorCode("oauth_refresh_missing_token")
         return token
 
     async def _fetch_runtime(
@@ -752,7 +757,7 @@ class ColabWakeAdapter(ServerlessWakeAdapter):
             if resp.status_code == 404:
                 return None
             if resp.status_code != 200:
-                raise RuntimeError(f"colab_get_runtime_http_{resp.status_code}")
+                raise _ColabErrorCode(f"colab_get_runtime_http_{resp.status_code}")
             return await self._read_json_capped(resp)
 
     async def _wait_for_operation(
@@ -763,7 +768,7 @@ class ColabWakeAdapter(ServerlessWakeAdapter):
         while not current.get("done", False):
             op_name = str(current.get("name") or "").strip()
             if ".." in op_name.split("/") or not _OP_NAME_RE.fullmatch(op_name):
-                raise RuntimeError("colab_invalid_operation_name")
+                raise _ColabErrorCode("colab_invalid_operation_name")
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 raise TimeoutError("colab_operation_timeout")
@@ -785,10 +790,10 @@ class ColabWakeAdapter(ServerlessWakeAdapter):
                     timeout=self._timeout_seconds,
                 ) as fb_resp:
                     if fb_resp.status_code != 200:
-                        raise RuntimeError(f"colab_operation_http_{fb_resp.status_code}")
+                        raise _ColabErrorCode(f"colab_operation_http_{fb_resp.status_code}")
                     current = await self._read_json_capped(fb_resp)
             elif status_code != 200:
-                raise RuntimeError(f"colab_operation_http_{status_code}")
+                raise _ColabErrorCode(f"colab_operation_http_{status_code}")
             else:
                 current = data
             if not current.get("done", False):
@@ -798,7 +803,8 @@ class ColabWakeAdapter(ServerlessWakeAdapter):
             code = err.get("code")
             if code == 6:  # ALREADY_EXISTS
                 return {"_already_exists": True}
-            raise RuntimeError(f"colab_operation_error_{code}")
+            safe_code = code if (isinstance(code, int) and not isinstance(code, bool)) else "unknown"
+            raise _ColabErrorCode(f"colab_operation_error_{safe_code}")
         resp_obj = current.get("response")
         return resp_obj if isinstance(resp_obj, dict) else {}
 
@@ -824,7 +830,7 @@ class ColabWakeAdapter(ServerlessWakeAdapter):
                 timeout=self._timeout_seconds,
             ) as resp:
                 if resp.status_code not in (200, 201, 202):
-                    raise RuntimeError(f"colab_create_runtime_http_{resp.status_code}")
+                    raise _ColabErrorCode(f"colab_create_runtime_http_{resp.status_code}")
                 op = await self._read_json_capped(resp)
             op_result = await self._wait_for_operation(client, auth_headers, op)
             if op_result.get("_already_exists") or not op_result.get("connectionInfo"):
@@ -832,12 +838,12 @@ class ColabWakeAdapter(ServerlessWakeAdapter):
             else:
                 runtime = op_result
         if not runtime or not isinstance(runtime.get("connectionInfo"), dict):
-            raise RuntimeError("colab_missing_connection_info")
+            raise _ColabErrorCode("colab_missing_connection_info")
         conn_info = runtime["connectionInfo"]
         conn_url = validate_colab_connection_url(str(conn_info.get("url") or ""))
         proxy_token = str(conn_info.get("token") or "").strip()
         if not proxy_token:
-            raise RuntimeError("colab_missing_proxy_token")
+            raise _ColabErrorCode("colab_missing_proxy_token")
         return conn_url, proxy_token
 
     async def _upload_text_file(
@@ -858,7 +864,7 @@ class ColabWakeAdapter(ServerlessWakeAdapter):
             timeout=self._timeout_seconds,
         )
         if resp.status_code not in (200, 201):
-            raise RuntimeError(f"colab_upload_http_{resp.status_code}")
+            raise _ColabErrorCode(f"colab_upload_http_{resp.status_code}")
 
     async def _upload_and_launch_worker(
         self,
@@ -886,11 +892,11 @@ class ColabWakeAdapter(ServerlessWakeAdapter):
             timeout=self._timeout_seconds,
         ) as k_resp:
             if k_resp.status_code not in (200, 201):
-                raise RuntimeError(f"colab_kernel_create_http_{k_resp.status_code}")
+                raise _ColabErrorCode(f"colab_kernel_create_http_{k_resp.status_code}")
             kernel_data = await self._read_json_capped(k_resp)
         kernel_id = str(kernel_data.get("id") or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9-]+", kernel_id):
-            raise RuntimeError("colab_invalid_kernel_id")
+            raise _ColabErrorCode("colab_invalid_kernel_id")
 
         env_payload: dict[str, str] = {
             "OMS_WORKER_URL": self.public_worker_url,
@@ -946,12 +952,13 @@ class ColabWakeAdapter(ServerlessWakeAdapter):
                 detail=f"runtime:{self.runtime_id}",
             )
         except Exception as exc:
-            error_code = (
+            raw_code = (
                 _scrub_all_secrets(str(exc), self._secrets(access_token, drive_access_token, proxy_token))
-                if isinstance(exc, RuntimeError)
+                if isinstance(exc, _ColabErrorCode)
                 else type(exc).__name__
             )
-            logger.warning("colab_wake_failed", extra={"error_code": error_code})
+            error_code = _sanitize_error_code(raw_code, "colab_wake_error")
+            logger.warning("colab_wake_failed: %s", error_code, extra={"error_code": error_code})
             return WakeResult(
                 triggered=False,
                 status="failed",
@@ -995,12 +1002,13 @@ class ColabWakeAdapter(ServerlessWakeAdapter):
                 detail=f"http_status_{resp.status_code}",
             )
         except Exception as exc:
-            error_code = (
+            raw_code = (
                 _scrub_all_secrets(str(exc), self._secrets(access_token))
-                if isinstance(exc, RuntimeError)
+                if isinstance(exc, _ColabErrorCode)
                 else type(exc).__name__
             )
-            logger.warning("colab_stop_failed", extra={"error_code": error_code})
+            error_code = _sanitize_error_code(raw_code, "colab_stop_error")
+            logger.warning("colab_stop_failed: %s", error_code, extra={"error_code": error_code})
             return WakeResult(
                 triggered=False,
                 status="failed",
