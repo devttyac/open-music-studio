@@ -9,16 +9,24 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
+  Command,
   Download,
+  FileMusic,
   Layers,
   Pause,
   Play,
+  RotateCcw,
   Save,
   Scissors,
   Trash2,
   Wand2,
 } from 'lucide-react';
 import { api } from '../api/client';
+import {
+  STUDIO_ACTIONS,
+  type StudioActionId,
+  getActionIcon,
+} from '../components/ActionPalette';
 import {
   STEM_NAMES,
   StemMixerEngine,
@@ -46,6 +54,9 @@ export interface StudioViewProps {
   currentTimeSec: number;
   onSeekMaster: (sec: number) => void;
   onRefreshData: () => Promise<void>;
+  pinnedActionIds?: StudioActionId[];
+  onRunPaletteAction?: (actionId: StudioActionId) => void;
+  onOpenActionsPalette?: () => void;
 }
 
 const STEM_LABELS: Record<StemName, string> = {
@@ -64,6 +75,9 @@ export const StudioView: React.FC<StudioViewProps> = ({
   currentTimeSec,
   onSeekMaster,
   onRefreshData,
+  pinnedActionIds = ['reverse', 'midi'],
+  onRunPaletteAction,
+  onOpenActionsPalette,
 }) => {
   const activeId = initialTrackId || tracks[0]?.id || null;
 
@@ -385,13 +399,56 @@ export const StudioView: React.FC<StudioViewProps> = ({
       const a = document.createElement('a');
       a.href = url;
       a.download = `${detail.title.replace(/[^a-z0-9._-]+/gi, '_')}-mix-bounce.wav`;
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
       setNotice('Bounced 16-bit PCM Master WAV downloaded.');
     } catch (err) {
       setError(extractErrorMessage(err, 'Failed to bounce master WAV'));
     } finally {
       setBouncing(false);
+    }
+  };
+
+  const handleReverseActiveTrack = async () => {
+    if (!detail) return;
+    setBusyAction('reverse');
+    setError(null);
+    setNotice(null);
+    try {
+      const reversed = await api.tracks.reverse(detail.id);
+      await onRefreshData();
+      onSelectTrackId(reversed.id);
+      onPlayUrl(reversed, api.tracks.audioUrl(reversed.id, 'wav'));
+      setNotice(`Reversed track created: "${reversed.title}" ($0 GPU).`);
+    } catch (err) {
+      setError(extractErrorMessage(err, 'Failed to reverse track'));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleExportMidi = async () => {
+    if (!detail) return;
+    setBusyAction('midi');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.tracks.exportMidi(detail.id);
+      const url = URL.createObjectURL(res.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = res.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setNotice(`Exported MIDI (${res.notes} notes via ${res.engine}).`);
+    } catch (err) {
+      setError(extractErrorMessage(err, 'Failed to export MIDI'));
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -442,6 +499,74 @@ export const StudioView: React.FC<StudioViewProps> = ({
 
       {detail && (
         <>
+          {/* QUICK ACTIONS & PINNED SHORTCUTS */}
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 8,
+            }}
+            data-testid="studio-quick-actions"
+          >
+            {pinnedActionIds.map((id) => {
+              const meta = STUDIO_ACTIONS.find((a) => a.id === id);
+              if (!meta) return null;
+              const isBusy = busyAction === id;
+              if (id === 'reverse') {
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleReverseActiveTrack()}
+                  >
+                    <RotateCcw size={13} />
+                    <span>{isBusy ? 'Reversing…' : 'Reverse Audio'}</span>
+                  </button>
+                );
+              }
+              if (id === 'midi') {
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleExportMidi()}
+                  >
+                    <FileMusic size={13} />
+                    <span>{isBusy ? 'Exporting MIDI…' : 'Export MIDI (.mid)'}</span>
+                  </button>
+                );
+              }
+              if (!onRunPaletteAction) return null;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busyAction !== null || (id === 'stems' && !user.quota.can_use_stems)}
+                  onClick={() => onRunPaletteAction(id)}
+                >
+                  {getActionIcon(id)}
+                  <span>{meta.label}</span>
+                </button>
+              );
+            })}
+            {onOpenActionsPalette && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={onOpenActionsPalette}
+              >
+                <Command size={13} />
+                <span>More Actions (/)</span>
+              </button>
+            )}
+          </div>
+
           {/* WAVEFORM DECK + REPLACE SECTION */}
           <section className="card">
             <div className="card-header">
