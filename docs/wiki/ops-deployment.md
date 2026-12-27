@@ -10,8 +10,10 @@ Open Music Studio separates **always-on control & storage** from **on-demand GPU
 
 - **VPS Control Plane (`docker-compose.yml`):**
   - `app`: FastAPI web/API backend (`python:3.12.9-slim-bookworm`, non-root `oms` UID `1000`, `read_only: true`, `cap_drop: [ALL]`), SQLite WAL database (or optional PostgreSQL via `DATABASE_URL`), persistent local-disk media storage (`STORAGE_ROOT`), `ffmpeg` normalization pipeline, lease reaper, housekeeping scheduler, and the provider-agnostic `ServerlessWakeCoordinator`. The image bundles `worker/oms_worker.py` and the hash-locked GPU requirement files under `/app/worker/` so Headless Colab Auto-Wake can upload the exact pinned worker version directly.
-  - `nginx`: Unprivileged dual-listener TLS reverse proxy (`nginxinc/nginx-unprivileged:1.27.4-alpine`, `cap_drop: [ALL]`, `read_only: true`). Public HTTPS (`443 -> 8443`, `PUBLIC_WORKER_DOMAIN`) allows **only** `/api/worker/*` (`client_max_body_size 160M`) and returns HTTP `404` for every other path. The private Tailscale listener (`:8080`) serves the Studio UI, `/api/*`, and authenticated/loopback `/metrics`.
-  - `tailscale`: Scoped userspace sidecar (`tailscale/tailscale:v1.82.0`, `TS_USERSPACE=true`, `cap_drop: [ALL]`, zero `CAP_SYS_MODULE`) tagged `tag:open-music-studio` so invited users access Open Music Studio over HTTPS without reaching VPS SSH, local LAN subnets, or other tailnet machines.
+  - `nginx`: Unprivileged dual-listener reverse proxy (`nginxinc/nginx-unprivileged:1.27.4-alpine`, `cap_drop: [ALL]`, `read_only: true`, strictly on `oms_internal`). Public HTTPS (`443 -> 8443`, `PUBLIC_WORKER_DOMAIN`) allows **only** `/api/worker/*` (`client_max_body_size 160M`, strict `$remote_addr` anti-spoofing) and returns HTTP `404` for every other path. The private Tailscale listener (`:8080`) serves the full Studio UI, `/api/*`, Admin, and authenticated/loopback `/metrics`, forwarding `X-Forwarded-Proto: https` and per-user Tailscale client IPs (`$tailscale_client_ip`, extracted strictly from the rightmost valid IPv4/IPv6 hop set by Tailscale Serve).
+  - `nginx-external` *(optional, `--profile tailscale-external`)*: Dedicated unprivileged guest reverse proxy (`infra/nginx/nginx-external.conf`, `cap_drop: [ALL]`, `read_only: true`, zero host ports, zero TLS private keys mounted) listening **only** on `:8081`. Bridges `oms_external_edge` to `app:8000` over `oms_internal` while hard-blocking `/api/admin/*`, `/api/worker/*`, `/api/worker-control/*`, `/api/stats/global`, `/api/stats/admin`, `/metrics`, `/readyz`, `/api/docs`, `/openapi.json`, and `/redoc` with HTTP `404`.
+  - `tailscale`: Scoped userspace sidecar (`tailscale/tailscale:v1.82.0`, `TS_USERSPACE=true`, `read_only: true`, `cap_drop: [ALL]`, zero `CAP_SYS_MODULE`) tagged `tag:open-music-studio` on `oms_internal` with declarative read-only `TS_SERVE_CONFIG=/config/serve-private.json` (`http://nginx:8080`, `AllowFunnel: false`) so container recreates and Dockge updates preserve Serve routing automatically.
+  - `tailscale-external` *(optional, `--profile tailscale-external`)*: Dedicated userspace sidecar (`read_only: true`, `cap_drop: [ALL]`) tagged `tag:oms-external` for **Tailscale Node Sharing**. Isolated solely on `oms_external_edge` with zero network path to `app:8000`, `nginx:8080`, `nginx:8443`, or `postgres`, and declaratively locked via `TS_SERVE_CONFIG=/config/serve-external.json` (`http://nginx-external:8081`, `AllowFunnel: false`) so external guests connect from their own Tailscale accounts and never join the operator's personal tailnet.
 - **Stateless GPU Worker (4 interchangeable modes — all speak the exact same outbound HTTPS `/api/worker/*` protocol):**
   1. **Headless Google Colab Auto-Wake (`SERVERLESS_PROVIDER=colab`, Section 5a):** Recommended for Google Colab Pro / Pro+ / Ultra subscribers. When a job is queued, the VPS calls the official Colab API (`colaboratory.googleapis.com/v1beta`) to boot a GPU runtime, uploads `oms_worker.py` over the Jupyter Contents API, launches it via WSS with a `0600` ephemeral env file, and deletes the runtime on idle or admin hard-stop (`?force=true`).
   2. **Manual Google Colab Notebook (`SERVERLESS_PROVIDER=none`, Section 5b):** Open `worker/colab_worker.ipynb` in a browser and run Cells 1–4 manually using Colab Secrets.
@@ -43,14 +45,14 @@ Open Music Studio separates **always-on control & storage** from **on-demand GPU
    python3 -c "import secrets; print('METRICS_BEARER_TOKEN=' + secrets.token_urlsafe(32))"
    ```
 3. Set `BOOTSTRAP_ADMIN_EMAIL`, `PUBLIC_WORKER_DOMAIN`, `TS_AUTHKEY`, `TRUSTED_PROXIES`, and desired default quotas/retention intervals in `.env`.
-4. Launch the production stack (with scoped Tailscale sidecar):
+4. Launch the production stack (with scoped private Tailscale sidecar; add `--profile tailscale-external` if enabling isolated external Node Sharing — see Section 3b):
    ```bash
    docker compose --profile tailscale up -d --build
    ```
    *(For local development with loopback-only host bindings on `127.0.0.1:8000` and `127.0.0.1:8080`, run `docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build`.)*
-5. Bind Tailscale Serve exclusively to the private Nginx Studio listener:
+5. Verify declarative Tailscale Serve routing (automatically applied on startup via `TS_SERVE_CONFIG=/config/serve-private.json` -> `http://nginx:8080`, and preserved across Dockge updates with `AllowFunnel: false`):
    ```bash
-   docker compose exec tailscale tailscale serve --bg http://nginx:8080
+   docker compose exec tailscale tailscale serve status
    ```
    *(If running behind an existing Nginx Proxy Manager on a shared Docker network, point `upstream oms_app` in your VPS-local `nginx.conf` to an unambiguous container name such as `open-music-studio-app:8000` instead of `app:8000` to avoid Docker DNS collisions. If public inbound TCP `443` is blocked by your VPS firewall, bind `127.0.0.1:18443:8443` on `nginx` and expose only `/api/worker/*` via `sudo tailscale funnel --bg --https=8443 https+insecure://127.0.0.1:18443`.)*
 6. Run initial database migrations before creating users:
@@ -68,7 +70,8 @@ Instead of cloning the repository and building locally, you can deploy the prebu
 
 1. Create a stack directory (e.g., `/opt/stacks/open-music-studio`) with:
    - `docker-compose.yml` and `docker-compose.ghcr.yml` (set `OMS_IMAGE_DIGEST=<64-hex-sha256-digest>` in `.env` — copy the digest from the GHCR package page or the `publish-image.yml` workflow output after the first release tag publish; mutable tags are rejected by `docker-compose.ghcr.yml`)
-   - `./infra/nginx/nginx.conf` (copied from `infra/nginx/nginx.conf`) and TLS certs in `./infra/nginx/certs/` (matching the volume paths in `docker-compose.yml`)
+   - `./infra/nginx/nginx.conf` (and `./infra/nginx/nginx-external.conf` if using `--profile tailscale-external`) plus TLS certs in `./infra/nginx/certs/` (matching the volume paths in `docker-compose.yml`)
+   - `./infra/tailscale/` (`serve-private.json` and, if using `--profile tailscale-external`, `serve-external.json`) mounted read-only at `/config:ro` so Dockge image updates retain Tailscale Serve routing automatically
    - `.env` (`chmod 600 .env`) populated from `.env.example` with generated secrets and `OMS_IMAGE_DIGEST`
    - Pre-created writable directories owned by UID `1000:1000` (since `app` runs as non-root `oms` with `read_only: true`):
      ```bash
@@ -86,13 +89,48 @@ Instead of cloning the repository and building locally, you can deploy the prebu
 
 ## 3. Scoped Tailscale Sidecar Isolation
 
-Never grant invited studio users broad access to your VPS host or personal tailnet. Configure your Tailscale ACL policy using `infra/tailscale/acl-template.json`:
+Never grant invited studio users broad access to your VPS host or personal tailnet. Open Music Studio supports two complementary Tailscale sidecar patterns:
+
+### 3a. Private Tailnet Sidecar (`--profile tailscale`, `tag:open-music-studio`)
+For your own devices and trusted members inside your tailnet, configure your Tailscale ACL policy using `infra/tailscale/acl-template.json`:
 
 1. Define `tagOwners` for `tag:open-music-studio` (owned strictly by `autogroup:admin`).
-2. Create an ephemeral auth key scoped to `tag:open-music-studio`.
+2. Create an ephemeral auth key scoped to `tag:open-music-studio` and set `TS_AUTHKEY` in `.env`.
 3. Add an explicit grant allowing `group:open-music-users` **TCP port `443` ONLY** to `tag:open-music-studio`:
    - Plaintext TCP `80` is denied.
    - SSH (`port 22`), direct app port (`8000`), Syncthing (`8384`), LAN subnet routers, and other tailnet machines are denied.
+4. `tailscale` mounts `./infra/tailscale:/config:ro` and sets `TS_SERVE_CONFIG=/config/serve-private.json` (with `read_only: true` and `AllowFunnel: false`), binding HTTPS `:443` to `http://nginx:8080` automatically on every restart or Dockge update.
+
+### 3b. Isolated External-User Sidecar via Tailscale Node Sharing (`--profile tailscale-external`, `tag:oms-external`)
+When inviting friends or external collaborators who should **never** join your personal tailnet or see your VPS, Macs, Syncthing, or LAN devices, use the dedicated opt-in `tailscale-external` sidecar with **Tailscale Node Sharing**:
+
+- **Why Node Sharing + a dedicated sidecar:** External guests remain on their own personal Tailscale accounts and see **only** the single shared `open-music-studio-guest` node on TCP `443`.
+- **Three layers of isolation:**
+  1. **Tailscale ACL (`infra/tailscale/acl-external-sharing.json`):** Declares `tag:oms-external` (owned by `autogroup:admin`), grants `autogroup:shared` **TCP `443` ONLY** to `tag:oms-external`, grants zero outbound paths from `tag:oms-external` (blocking lateral movement to `tag:open-music-studio` or LAN CIDRs), and ships built-in ACL `tests` that reject policy drift.
+  2. **Docker network isolation (`oms_external_edge`):** `tailscale-external` attaches **only** to `oms_external_edge` alongside the dedicated `nginx-external` container — it has zero L3/DNS route to `app:8000`, `nginx:8080`, `nginx:8443`, `tailscale`, or `postgres`, and `nginx-external` mounts zero TLS private keys. Both sidecars run `TS_USERSPACE=true`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, writable `/tmp`, `/run`, and `/var/cache` `tmpfs` mounts, and declarative read-only `TS_SERVE_CONFIG` (`serve-external.json` -> `http://nginx-external:8081`, `AllowFunnel: false`).
+  3. **Dedicated Nginx guest listener (`nginx-external:8081`):** Hard-blocks `/api/admin/*`, `/api/worker/*`, `/api/worker-control/*`, `/api/stats/global`, `/api/stats/admin`, `/metrics`, `/readyz`, `/api/docs`, `/openapi.json`, and `/redoc` (exact paths, subpaths, and case variants) with HTTP `404`, while serving standard guest Studio routes, SSE (`/api/events`), and per-user rate-limited login/MFA (`/api/auth/login`, `/api/auth/mfa/*`). Both `nginx:8080` and `nginx-external:8081` forward `X-Forwarded-Proto: https` and overwrite both `X-Real-IP` and `X-Forwarded-For` with the verified rightmost IPv4/IPv6 Tailscale Serve hop (`$tailscale_client_ip`), stripping any client-spoofed prefix without weakening `:8443` public anti-spoofing.
+
+#### Activation Steps
+1. Merge `infra/tailscale/acl-external-sharing.json` into **Tailscale Admin Console → Access Controls** and confirm all built-in `tests` pass. *(Note: Tailscale rejects `"src": "autogroup:shared"` inside `"tests"`, so once an external guest accepts a share invite you may optionally add a concrete test entry with their invited email asserting `accept: ["tag:oms-external:443"]` and `deny: ["tag:open-music-studio:443", "tag:oms-external:22"]`.)*
+2. Generate a **separate** Tailscale auth key tagged `tag:oms-external` (never reuse `TS_AUTHKEY`) and set `TS_EXTERNAL_AUTHKEY` in `.env` (optionally customize `TS_EXTERNAL_HOSTNAME`, default `open-music-studio-guest`).
+3. Start both sidecars:
+   ```bash
+   docker compose --profile tailscale --profile tailscale-external up -d
+   ```
+   Verify declarative Serve state on the external node:
+   ```bash
+   docker compose exec tailscale-external tailscale serve status
+   ```
+4. In **Tailscale Admin Console → Machines → `open-music-studio-guest` → Share…**, create a single-use invite link or invite the guest's Tailscale account.
+5. Over your **private** `:8080` URL, create a non-admin Studio account (`role: user`) in **Admin → Users** with appropriate quotas. Mandatory TOTP MFA enrollment triggers on their first sign-in.
+6. Smoke-test guest route isolation against the external `https://open-music-studio-guest.<tailnet>.ts.net` URL:
+   ```bash
+   # All restricted endpoints MUST return HTTP 404 on the external guest listener:
+   for path in /api/admin/users /api/worker/poll /api/worker-control/wake /api/worker-control/shutdown /api/stats/global /metrics /readyz /openapi.json; do
+     echo "$path -> $(curl -s -o /dev/null -w '%{http_code}' "https://open-music-studio-guest.<tailnet>.ts.net${path}")"
+   done
+   ```
+   *(If you ever sign in with an admin account on the guest URL by mistake, admin tabs and GPU controls fail safely with a notice directing you to the private studio URL.)*
 
 ---
 
@@ -282,7 +320,7 @@ Back up two directories on a daily encrypted schedule:
 ### User Data-Erasure Procedure (Offboarding / Deletion Request)
 To completely erase a user's stored audio and personal data:
 1. In **Admin → Users**, disable the user account immediately (revokes all active sessions).
-2. Remove the user from `group:open-music-users` in your Tailscale ACL policy.
+2. Remove the user from `group:open-music-users` in your Tailscale ACL policy (or, for external Node Sharing guests, revoke their share on `open-music-studio-guest` in **Tailscale Admin Console → Machines**).
 3. Delete the user's tracks, stems, audio seeds, drafts, and workspaces via Admin/CLI and remove their per-user storage directories (`storage/{seeds,tracks,stems,peaks}/<user_uuid>/`) on the VPS host.
 4. Note that tamper-evident `audit_events` retain minimal non-content security metadata (`actor_user_id` UUID, action, timestamp) to preserve hash-chain integrity; verify the chain afterward via **Admin → Audit → Verify Hash Chain**.
 5. Prune any expired offline backups on your normal encrypted backup retention schedule.

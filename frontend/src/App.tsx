@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ApiError,
   api,
   setUnauthorizedHandler,
   subscribeStudioEvents,
@@ -390,19 +391,6 @@ export const App: React.FC = () => {
     setActiveWorkspaceId(created.id);
   }, []);
 
-  const handleShutdownGpu = useCallback(async () => {
-    if (user?.role === 'admin') {
-      await api.admin.shutdownWorker(worker?.worker_id);
-    } else {
-      await api.workerControl.shutdown(worker?.worker_id);
-    }
-    const s = await api.stats.me().catch(() => null);
-    if (s) {
-      const w = s.workers.find((x) => x.status !== 'offline') || s.workers[0] || null;
-      setWorker(w);
-    }
-  }, [user, worker]);
-
   const handleLogout = useCallback(async () => {
     try {
       await api.auth.logout();
@@ -477,7 +465,33 @@ export const App: React.FC = () => {
     }, 5000);
   }, []);
 
+  const handleShutdownGpu = useCallback(async () => {
+    if (user?.role !== 'admin') {
+      showActionToast('Only administrators can shut down the GPU worker.', 'error');
+      return;
+    }
+    try {
+      await api.admin.shutdownWorker(worker?.worker_id);
+      const s = await api.stats.me().catch(() => null);
+      if (s) {
+        const w = s.workers.find((x) => x.status !== 'offline') || s.workers[0] || null;
+        setWorker(w);
+      }
+      showActionToast('GPU drain & shutdown requested.', 'ok');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        showActionToast('GPU control is disabled on the external guest listener. Use the private studio URL.', 'error');
+        return;
+      }
+      showActionToast('Unable to shut down the GPU worker. Check server logs.', 'error');
+    }
+  }, [showActionToast, user, worker]);
+
   const handleWakeGpu = useCallback(async () => {
+    if (user?.role !== 'admin') {
+      showActionToast('Only administrators can wake the GPU worker.', 'error');
+      return;
+    }
     try {
       const res = await api.workerControl.wake();
       if (res.status === 'already_online') {
@@ -513,11 +527,15 @@ export const App: React.FC = () => {
         return;
       }
       showActionToast('Cloud GPU wake request was not triggered.', 'error');
-    } catch {
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        showActionToast('GPU control is disabled on the external guest listener. Use the private studio URL.', 'error');
+        return;
+      }
       setWorker((prev) => makePendingWorker(prev, 'wake_failed'));
       showActionToast('Unable to wake the cloud GPU runtime. Check server logs.', 'error');
     }
-  }, [showActionToast]);
+  }, [showActionToast, user]);
 
   const handleRunPaletteAction = useCallback(
     async (actionId: StudioActionId) => {

@@ -6,7 +6,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
-import { api } from '../api/client';
+import { ApiError, api } from '../api/client';
 import type { GlobalStatsOut, MyStatsOut, UserProfileOut } from '../types/api';
 import { extractErrorMessage, formatBytes, formatDateTime, formatTimecode } from '../utils/format';
 
@@ -26,15 +26,28 @@ export const StatsView: React.FC<StatsViewProps> = ({ user }) => {
     try {
       const personal = await api.stats.me();
       setMyStats(personal);
-      if (user.role === 'admin') {
-        const glob = await api.stats.global();
-        setGlobalStats(glob);
-      }
     } catch (err) {
       setError(extractErrorMessage(err, 'Failed to fetch usage statistics'));
-    } finally {
       setLoading(false);
+      return;
     }
+
+    if (user.role === 'admin') {
+      try {
+        const glob = await api.stats.global();
+        setGlobalStats(glob);
+      } catch (err) {
+        setGlobalStats(null);
+        if (err instanceof ApiError && err.status === 404) {
+          setError('Global admin stats are disabled on the external guest listener. Use the private studio URL.');
+        } else {
+          setError(extractErrorMessage(err, 'Failed to fetch global admin statistics'));
+        }
+      }
+    } else {
+      setGlobalStats(null);
+    }
+    setLoading(false);
   };
 
   useEffect(() => {
