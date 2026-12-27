@@ -97,17 +97,59 @@ export interface ComposerDraftOut {
   updated_at: string | null;
 }
 
+export type VocalTuneKey =
+  | 'Auto'
+  | 'C'
+  | 'C#'
+  | 'D'
+  | 'D#'
+  | 'E'
+  | 'F'
+  | 'F#'
+  | 'G'
+  | 'G#'
+  | 'A'
+  | 'A#'
+  | 'B';
+
+export type VocalTuneScale =
+  | 'Major'
+  | 'Minor'
+  | 'Chromatic'
+  | 'Pentatonic Major'
+  | 'Pentatonic Minor'
+  | 'Dorian'
+  | 'Mixolydian';
+
 export interface AudioSeedOut {
   id: string;
   owner_user_id: string;
   workspace_id: string | null;
   title: string;
-  source_type: 'upload' | 'mic_recording';
+  source_type: 'upload' | 'mic_recording' | 'vocal_tune';
   original_mime: string;
   duration_sec: number;
   size_bytes: number;
   sha256: string;
   created_at: string;
+}
+
+export interface VocalTuneSeedRequest {
+  key: VocalTuneKey;
+  scale: VocalTuneScale;
+  retune_speed: number;
+  correction_strength: number;
+  transpose_semitones: number;
+  preserve_formants: boolean;
+  title?: string | null;
+}
+
+export interface VocalTuneSeedOut extends AudioSeedOut {
+  parent_seed_id: string;
+  detected_key: string;
+  applied_key: string;
+  scale: string;
+  processing_ms: number;
 }
 
 export interface StemChannelState {
@@ -158,6 +200,16 @@ export interface TrackOut {
     start_sec?: number;
     end_sec?: number;
     extend_from_sec?: number;
+    applied_key?: string;
+    detected_key?: string;
+    scale?: string;
+    retune_speed?: number;
+    correction_strength?: number;
+    transpose_semitones?: number;
+    preserve_formants?: boolean;
+    source_mode?: 'stems_remix' | 'full_track';
+    voiced_ratio?: number;
+    processing_ms?: number;
   } | null;
   size_bytes: number;
   is_starred: boolean;
@@ -165,6 +217,25 @@ export interface TrackOut {
   notes: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface VocalTuneRequest {
+  key: VocalTuneKey;
+  scale: VocalTuneScale;
+  retune_speed: number;
+  correction_strength: number;
+  transpose_semitones: number;
+  preserve_formants: boolean;
+  allow_full_track?: boolean;
+  create_candidate?: boolean;
+}
+
+export interface VocalTuneTrackOut extends TrackOut {
+  detected_key: string;
+  applied_key: string;
+  scale: string;
+  source_mode: 'stems_remix' | 'full_track';
+  processing_ms: number;
 }
 
 export interface TrackDetailOut extends TrackOut {

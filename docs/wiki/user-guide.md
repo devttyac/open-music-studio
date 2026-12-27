@@ -104,7 +104,18 @@ Press **`/`** (outside text inputs), **`Cmd+K` / `Ctrl+K`**, or click **Actions 
 
 - **Keyboard navigation:** Type to filter commands, press `↑`/`↓` to move, `Enter` to run, and `Esc` to close.
 - **Pin favorites:** Click the pin icon beside any command to keep it as a one-click button in the Studio workbench bar (saved locally in your browser).
-- **Available slash commands:** `/reverse`, `/midi`, `/cover`, `/repaint`, `/extend`, `/stems`, `/download`, `/create`, `/batch`, `/library`, `/seeds`, and `/wiki`.
+- **Available slash commands:** `/reverse`, `/midi`, `/tune`, `/cover`, `/repaint`, `/extend`, `/stems`, `/download`, `/create`, `/batch`, `/library`, `/seeds`, and `/wiki`.
+
+### Vocal Tune (`/tune`, `$0` GPU)
+Pitch-correct vocals locally on the Studio CPU (`oms-dsp-vocal-tune`, `$0` GPU) without sending audio to a GPU worker:
+
+- **Studio Workflow (Stem-Aware Auto-Remix & Solo Vocal Mode):**
+  - When a track already has **4 separated stems** (`vocals`, `drums`, `bass`, `other`), **Vocal Tune** automatically tunes only the `vocals` stem and remixes it cleanly with the backing stems and peak limiting.
+  - On full mixes without separated stems, the server returns `409 STEMS_REQUIRED` so backing instruments are not distorted. Click **Separate 4 Stems** first, or check **Direct Full-Track Tuning (Solo Vocal / Acapella)** if the track is an isolated vocal clip.
+  - Configure **Key** (`Auto` or `C`–`B`), **Scale** (`Major`, `Minor`, `Chromatic`, `Pentatonic Major`, `Pentatonic Minor`, `Dorian`, `Mixolydian`), **Retune Speed** (`Hard` instant snap to `Natural` vibrato-preserving glide), **Correction Strength** (`0–100%`), **Transpose** (`-12` to `+12` semitones), and **Preserve Formants** (enabled by default to keep natural vocal timbre).
+  - Submissions create a non-destructive candidate track for **A · Original** vs **B · Candidate** audition in Studio. Click **Commit Candidate** to promote it or **Discard Candidate** to leave the original track unchanged.
+- **Seeds & Voices Workflow (Tuned Cover Seeds):**
+  - Click **Tune** on any row in **Saved Audio Seeds** to open inline Vocal Tune controls, create a non-destructive tuned seed (`source_type: vocal_tune`), preview it immediately, and click **Use as Cover Seed** to feed the pitch-corrected vocal into `Create`.
 
 ### Reverse Audio (`/reverse`)
 Creates a frame-accurate reversed copy of any owned ready PCM WAV track directly on the Studio server (`$0` GPU, streamed in 64 KB chunks). The reversed track is linked to its parent in track lineage, counts against your storage quota, and logs `track.reversed` to the audit trail.

@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
+import os
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -11,15 +16,21 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from oms.audio import (
+    AUDIO_DSP_SEMAPHORE,
     AudioValidationError,
     build_range_audio_response,
+    compute_waveform_peaks_sync,
     detect_audio_mime_from_magic,
+    get_user_quota_lock,
     normalize_and_compute_peaks,
 )
+from oms.audit import append_audit_event
 from oms.auth import (
     AuthContext,
     assert_owned,
     enforce_storage_quota,
+    get_client_ip,
+    get_correlation_id,
     get_db,
     get_settings,
     get_storage,
@@ -27,9 +38,10 @@ from oms.auth import (
 )
 from oms.config import Settings
 from oms.models import AudioSeed, Job, Workspace, new_uuid
-from oms.schemas import AudioSeedOut, AudioSeedUpdate
+from oms.schemas import AudioSeedOut, AudioSeedUpdate, VocalTuneSeedOut, VocalTuneSeedRequest
 from oms.security import sanitize_untrusted_text
 from oms.storage import StorageManager
+from oms.vocal_tune import VocalTuneParams, VocalTuneResult, vocal_tune_wav_to_file
 
 router = APIRouter(prefix="/api/seeds", tags=["seeds"])
 
@@ -243,3 +255,187 @@ async def delete_seed(
     storage.delete_rel_path(seed.peaks_rel_path)
     await db.delete(seed)
     await db.commit()
+
+
+def _sha256_file_sync(path: Path) -> str:
+    hasher = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    with os.fdopen(fd, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+@router.post("/{seed_id}/vocal-tune", response_model=VocalTuneSeedOut, status_code=status.HTTP_201_CREATED)
+async def vocal_tune_seed(
+    seed_id: str,
+    request: Request,
+    body: VocalTuneSeedRequest = VocalTuneSeedRequest(),
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageManager = Depends(get_storage),
+) -> VocalTuneSeedOut:
+    """Non-destructively pitch-correct an owned audio seed locally ($0 GPU) into a new AudioSeed."""
+    if not ctx.quota.can_use_covers:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "FEATURE_DISABLED", "message": "Covers / audio seeds feature is disabled"},
+        )
+
+    seed = assert_owned(await db.get(AudioSeed, seed_id), ctx.user, "Audio seed")
+    src_path = storage.resolve_safe(seed.storage_rel_path)
+    if not src_path.exists() or not src_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio seed file not found")
+
+    dsp_params = VocalTuneParams(
+        key=body.key,
+        scale=body.scale,
+        retune_speed=body.retune_speed,
+        correction_strength=body.correction_strength,
+        transpose_semitones=body.transpose_semitones,
+        preserve_formants=body.preserve_formants,
+    )
+
+    new_seed_id = new_uuid()
+    wav_rel = storage.seed_rel_path(ctx.user.id, new_seed_id)
+    peaks_rel = storage.peaks_rel_path(ctx.user.id, new_seed_id)
+    dest_wav = storage.resolve_safe(wav_rel)
+    written_rels: list[str] = []
+    cancel_event = threading.Event()
+    user_lock = get_user_quota_lock(ctx.user.id)
+
+    async with user_lock:
+        async with AUDIO_DSP_SEMAPHORE:
+            await enforce_storage_quota(
+                db, user=ctx.user, quota=ctx.quota, incoming_bytes=int(seed.size_bytes or 0) + 16384
+            )
+            deadline = time.monotonic() + 25.0
+            aborted = False
+
+            def _cleanup_late_output(task: asyncio.Task[VocalTuneResult]) -> None:
+                try:
+                    task.exception()
+                except BaseException:
+                    pass
+                if aborted:
+                    storage.delete_rel_path(wav_rel)
+
+            try:
+                worker_task = asyncio.create_task(
+                    asyncio.to_thread(
+                        vocal_tune_wav_to_file,
+                        src_path,
+                        dest_wav,
+                        dsp_params,
+                        cancel_event=cancel_event,
+                        deadline_monotonic=deadline,
+                    )
+                )
+                worker_task.add_done_callback(_cleanup_late_output)
+                result = await asyncio.wait_for(asyncio.shield(worker_task), timeout=25.0)
+                written_rels.append(wav_rel)
+            except AudioValidationError as exc:
+                aborted = True
+                storage.delete_rel_path(wav_rel)
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=str(exc),
+                ) from exc
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                aborted = True
+                cancel_event.set()
+                storage.delete_rel_path(wav_rel)
+                raise HTTPException(
+                    status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                    detail="Vocal tuning timed out",
+                ) from exc
+            except asyncio.CancelledError:
+                aborted = True
+                cancel_event.set()
+                storage.delete_rel_path(wav_rel)
+                raise
+            finally:
+                cancel_event.set()
+
+            try:
+                peaks_payload = await asyncio.to_thread(compute_waveform_peaks_sync, dest_wav, 256)
+                peaks_bytes = json.dumps(peaks_payload, separators=(",", ":")).encode("utf-8")
+                sha256_hex = await asyncio.to_thread(_sha256_file_sync, dest_wav)
+                await enforce_storage_quota(
+                    db,
+                    user=ctx.user,
+                    quota=ctx.quota,
+                    incoming_bytes=result.size_bytes + len(peaks_bytes),
+                )
+                await asyncio.to_thread(storage.write_bytes_atomic, peaks_rel, peaks_bytes)
+                written_rels.append(peaks_rel)
+
+                fallback_title = f"{sanitize_untrusted_text(seed.title, 146) or 'Audio Seed'} (Tuned)"
+                safe_title = (sanitize_untrusted_text(body.title, 160) if body.title else "") or fallback_title
+
+                new_seed = AudioSeed(
+                    id=new_seed_id,
+                    owner_user_id=ctx.user.id,
+                    workspace_id=seed.workspace_id,
+                    title=safe_title,
+                    source_type="vocal_tune",
+                    original_mime="audio/wav",
+                    storage_rel_path=wav_rel,
+                    peaks_rel_path=peaks_rel,
+                    duration_sec=result.duration_sec,
+                    size_bytes=result.size_bytes,
+                    sha256=sha256_hex,
+                    persona_metadata_json={
+                        "parent_seed_id": seed.id,
+                        "vocal_tune": {
+                            "applied_key": result.applied_key,
+                            "detected_key": result.detected_key,
+                            "scale": body.scale,
+                            "retune_speed": body.retune_speed,
+                            "correction_strength": body.correction_strength,
+                            "transpose_semitones": body.transpose_semitones,
+                            "preserve_formants": body.preserve_formants,
+                            "voiced_ratio": result.voiced_ratio,
+                            "processing_ms": result.processing_ms,
+                        },
+                    },
+                )
+                db.add(new_seed)
+                await db.commit()
+            except BaseException:
+                await db.rollback()
+                for rel in written_rels:
+                    storage.delete_rel_path(rel)
+                raise
+
+    await append_audit_event(
+        db,
+        actor_user_id=ctx.user.id,
+        action="seed.vocal_tuned",
+        target_type="audio_seed",
+        target_id=new_seed.id,
+        ip_address=get_client_ip(request),
+        correlation_id=get_correlation_id(request),
+        metadata={
+            "parent_seed_id": seed.id,
+            "size_bytes": result.size_bytes,
+            "detected_key": result.detected_key,
+            "applied_key": result.applied_key,
+            "scale": body.scale,
+        },
+    )
+    await db.refresh(new_seed)
+
+    base = AudioSeedOut.model_validate(new_seed).model_dump()
+    return VocalTuneSeedOut(
+        **base,
+        parent_seed_id=seed.id,
+        detected_key=result.detected_key,
+        applied_key=result.applied_key,
+        scale=result.scale,
+        processing_ms=result.processing_ms,
+    )

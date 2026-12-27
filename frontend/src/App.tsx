@@ -92,6 +92,7 @@ export const App: React.FC = () => {
 
   // Cross-view selection state
   const [studioTrackId, setStudioTrackId] = useState<string | null>(null);
+  const [vocalTuneFocusSeq, setVocalTuneFocusSeq] = useState(0);
   const [preselectedSeedId, setPreselectedSeedId] = useState<string | null>(null);
 
   // Actions palette & pinned shortcuts state
@@ -145,6 +146,7 @@ export const App: React.FC = () => {
     setWorker(null);
     setSseConnected(false);
     setStudioTrackId(null);
+    setVocalTuneFocusSeq(0);
     setPreselectedSeedId(null);
     setCurrentTrack(null);
     setIsPlaying(false);
@@ -409,7 +411,12 @@ export const App: React.FC = () => {
     }
   }, [resetSessionState]);
 
+  const handleConsumeVocalTuneFocus = useCallback(() => {
+    setVocalTuneFocusSeq(0);
+  }, []);
+
   const handleOpenInStudio = useCallback((trackId: string) => {
+    setVocalTuneFocusSeq(0);
     setStudioTrackId(trackId);
     setActiveView('studio');
   }, []);
@@ -539,6 +546,13 @@ export const App: React.FC = () => {
         case 'extend':
           if (targetTrack) {
             setStudioTrackId(targetTrack.id);
+            setActiveView('studio');
+          }
+          return;
+        case 'tune':
+          if (targetTrack) {
+            setStudioTrackId(targetTrack.id);
+            setVocalTuneFocusSeq((n) => n + 1);
             setActiveView('studio');
           }
           return;
@@ -711,6 +725,8 @@ export const App: React.FC = () => {
             user={user}
             tracks={tracks}
             initialTrackId={studioTrackId}
+            vocalTuneFocusSeq={vocalTuneFocusSeq}
+            onConsumeVocalTuneFocus={handleConsumeVocalTuneFocus}
             onSelectTrackId={setStudioTrackId}
             onPlayUrl={(t, url) => playTrack(t, url)}
             currentTimeSec={currentTimeSec}

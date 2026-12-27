@@ -30,6 +30,10 @@ import type {
   TrackOut,
   UserProfileOut,
   UserRole,
+  VocalTuneRequest,
+  VocalTuneSeedOut,
+  VocalTuneSeedRequest,
+  VocalTuneTrackOut,
   WikiPageDetail,
   WikiPageSummary,
   WorkspaceOut,
@@ -384,6 +388,12 @@ export const api = {
     peaks(seedId: string): Promise<PeaksPayload> {
       return apiRequest<PeaksPayload>(`/api/seeds/${encodeURIComponent(seedId)}/peaks`);
     },
+    vocalTune(seedId: string, body: VocalTuneSeedRequest): Promise<VocalTuneSeedOut> {
+      return apiRequest<VocalTuneSeedOut>(`/api/seeds/${encodeURIComponent(seedId)}/vocal-tune`, {
+        method: 'POST',
+        body,
+      });
+    },
   },
 
   // -------------------------------------------------------------------------
@@ -494,6 +504,12 @@ export const api = {
     reverse(trackId: string): Promise<TrackOut> {
       return apiRequest<TrackOut>(`/api/tracks/${encodeURIComponent(trackId)}/reverse`, {
         method: 'POST',
+      });
+    },
+    vocalTune(trackId: string, body: VocalTuneRequest): Promise<VocalTuneTrackOut> {
+      return apiRequest<VocalTuneTrackOut>(`/api/tracks/${encodeURIComponent(trackId)}/vocal-tune`, {
+        method: 'POST',
+        body,
       });
     },
     async exportMidi(

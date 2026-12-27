@@ -179,6 +179,14 @@ class AudioSeedOut(BaseModel):
     created_at: datetime
 
 
+class VocalTuneSeedOut(AudioSeedOut):
+    parent_seed_id: str
+    detected_key: str
+    applied_key: str
+    scale: str
+    processing_ms: int
+
+
 # ---------------------------------------------------------------------------
 # Jobs, Tracks, Stems & Batches
 # ---------------------------------------------------------------------------
@@ -275,6 +283,41 @@ class ExtendRequest(BaseModel):
 
 class StemSplitRequest(BaseModel):
     force: bool = False
+
+
+VocalTuneKey = Literal[
+    "Auto", "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
+]
+VocalTuneScale = Literal[
+    "Major",
+    "Minor",
+    "Chromatic",
+    "Pentatonic Major",
+    "Pentatonic Minor",
+    "Dorian",
+    "Mixolydian",
+]
+
+
+class VocalTuneRequest(BaseModel):
+    key: VocalTuneKey = "Auto"
+    scale: VocalTuneScale = "Major"
+    retune_speed: float = Field(default=0.25, ge=0.0, le=1.0)
+    correction_strength: float = Field(default=0.85, ge=0.0, le=1.0)
+    transpose_semitones: int = Field(default=0, ge=-12, le=12)
+    preserve_formants: bool = True
+    allow_full_track: bool = False
+    create_candidate: bool = True
+
+
+class VocalTuneSeedRequest(BaseModel):
+    key: VocalTuneKey = "Auto"
+    scale: VocalTuneScale = "Major"
+    retune_speed: float = Field(default=0.25, ge=0.0, le=1.0)
+    correction_strength: float = Field(default=0.85, ge=0.0, le=1.0)
+    transpose_semitones: int = Field(default=0, ge=-12, le=12)
+    preserve_formants: bool = True
+    title: str | None = Field(default=None, min_length=1, max_length=160)
 
 
 class JobOut(BaseModel):
@@ -437,6 +480,14 @@ class TrackOut(BaseModel):
     notes: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class VocalTuneTrackOut(TrackOut):
+    detected_key: str
+    applied_key: str
+    scale: str
+    source_mode: Literal["stems_remix", "full_track"]
+    processing_ms: int
 
 
 class TrackLineageNode(BaseModel):

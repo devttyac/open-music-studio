@@ -151,14 +151,13 @@ export const CreateView: React.FC<CreateViewProps> = ({
     };
   }, [workspaceId, localDraftKey]);
 
-  // Apply preselected Cover seed when navigated from Seeds & Voices
+  // Apply preselected Cover seed when navigated from Seeds & Voices (wait until draft hydration finishes)
   useEffect(() => {
-    if (preselectedSeedId) {
-      setDraft((prev) => ({ ...prev, parent_seed_id: preselectedSeedId }));
-      setNotice('Audio seed attached for Cover generation.');
-      onClearPreselectedSeed?.();
-    }
-  }, [preselectedSeedId, onClearPreselectedSeed]);
+    if (!preselectedSeedId || !workspaceId || draftLoadedWs !== workspaceId) return;
+    setDraft((prev) => ({ ...prev, parent_seed_id: preselectedSeedId }));
+    setNotice('Audio seed attached for Cover generation.');
+    onClearPreselectedSeed?.();
+  }, [preselectedSeedId, draftLoadedWs, workspaceId, onClearPreselectedSeed]);
 
   // Debounced autosave to localStorage + PUT /api/workspaces/{id}/draft
   useEffect(() => {

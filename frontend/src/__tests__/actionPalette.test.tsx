@@ -135,6 +135,52 @@ describe('ActionPalette', () => {
     expect(loadPinnedActionIds()).toEqual(['stems', 'midi']);
   });
 
+  it('filters /tune (Vocal Tune), dispatches on Enter, and disables when no track is selected', () => {
+    const onClose = vi.fn();
+    const onRunAction = vi.fn();
+    const onTogglePin = vi.fn();
+
+    const { rerender } = render(
+      <ActionPalette
+        open
+        activeTrack={sampleTrack}
+        pinnedIds={['reverse', 'midi']}
+        onClose={onClose}
+        onRunAction={onRunAction}
+        onTogglePin={onTogglePin}
+      />,
+    );
+
+    const search = screen.getByLabelText('Search studio actions');
+    fireEvent.change(search, { target: { value: '/tune' } });
+    expect(screen.getByText('Vocal Tune')).toBeTruthy();
+    expect(screen.queryByText('Reverse Audio')).toBeNull();
+
+    fireEvent.keyDown(search, { key: 'Enter' });
+    expect(onRunAction).toHaveBeenCalledWith('tune');
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByLabelText('Pin Vocal Tune'));
+    expect(onTogglePin).toHaveBeenCalledWith('tune');
+
+    rerender(
+      <ActionPalette
+        open
+        activeTrack={null}
+        pinnedIds={['reverse', 'midi']}
+        onClose={onClose}
+        onRunAction={onRunAction}
+        onTogglePin={onTogglePin}
+      />,
+    );
+    const tuneSearch = screen.getByLabelText('Search studio actions');
+    fireEvent.change(tuneSearch, { target: { value: '/tune' } });
+    const tuneOption = screen.getByRole('option');
+    expect(tuneOption.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.keyDown(tuneSearch, { key: 'Enter' });
+    expect(onRunAction).toHaveBeenCalledTimes(1);
+  });
+
   it('disables /stems action when canUseStems is false', () => {
     const onRunAction = vi.fn();
     render(

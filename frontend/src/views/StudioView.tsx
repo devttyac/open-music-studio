@@ -18,10 +18,11 @@ import {
   RotateCcw,
   Save,
   Scissors,
+  Sliders,
   Trash2,
   Wand2,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { ApiError, api } from '../api/client';
 import {
   STUDIO_ACTIONS,
   type StudioActionId,
@@ -40,6 +41,8 @@ import type {
   TrackDetailOut,
   TrackOut,
   UserProfileOut,
+  VocalTuneKey,
+  VocalTuneScale,
 } from '../types/api';
 import { extractErrorMessage, formatEngineProvenance, formatTimecode } from '../utils/format';
 import { WaveformCanvas, clampSelectionBounds } from '../components/WaveformCanvas';
@@ -49,6 +52,8 @@ export interface StudioViewProps {
   user: UserProfileOut;
   tracks: TrackOut[];
   initialTrackId: string | null;
+  vocalTuneFocusSeq?: number;
+  onConsumeVocalTuneFocus?: () => void;
   onSelectTrackId: (id: string) => void;
   onPlayUrl: (track: TrackOut, overrideUrl?: string) => void;
   currentTimeSec: number;
@@ -66,10 +71,38 @@ const STEM_LABELS: Record<StemName, string> = {
   other: 'Other',
 };
 
+const VOCAL_TUNE_KEYS: readonly VocalTuneKey[] = [
+  'Auto',
+  'C',
+  'C#',
+  'D',
+  'D#',
+  'E',
+  'F',
+  'F#',
+  'G',
+  'G#',
+  'A',
+  'A#',
+  'B',
+];
+
+const VOCAL_TUNE_SCALES: readonly VocalTuneScale[] = [
+  'Major',
+  'Minor',
+  'Chromatic',
+  'Pentatonic Major',
+  'Pentatonic Minor',
+  'Dorian',
+  'Mixolydian',
+];
+
 export const StudioView: React.FC<StudioViewProps> = ({
   user,
   tracks,
   initialTrackId,
+  vocalTuneFocusSeq = 0,
+  onConsumeVocalTuneFocus,
   onSelectTrackId,
   onPlayUrl,
   currentTimeSec,
@@ -97,6 +130,19 @@ export const StudioView: React.FC<StudioViewProps> = ({
   const [extendDuration, setExtendDuration] = useState(30);
   const [extendLyrics, setExtendLyrics] = useState('');
   const [extendStyle, setExtendStyle] = useState('');
+
+  // Vocal Tune form
+  const vocalTuneSectionRef = useRef<HTMLElement | null>(null);
+  const vocalTuneKeySelectRef = useRef<HTMLSelectElement | null>(null);
+  const lastHandledFocusSeqRef = useRef(0);
+  const [vtKey, setVtKey] = useState<VocalTuneKey>('Auto');
+  const [vtScale, setVtScale] = useState<VocalTuneScale>('Major');
+  const [vtRetuneSpeed, setVtRetuneSpeed] = useState(0.25);
+  const [vtCorrectionStrength, setVtCorrectionStrength] = useState(0.85);
+  const [vtTranspose, setVtTranspose] = useState(0);
+  const [vtPreserveFormants, setVtPreserveFormants] = useState(true);
+  const [vtAllowFullTrack, setVtAllowFullTrack] = useState(false);
+  const [stemsRequiredError, setStemsRequiredError] = useState(false);
 
   // 4-Stem Web Audio Mixer
   const mixerRef = useRef<StemMixerEngine | null>(null);
@@ -142,6 +188,8 @@ export const StudioView: React.FC<StudioViewProps> = ({
 
   const loadTrackWorkbench = async (trackId: string) => {
     setError(null);
+    setVtAllowFullTrack(false);
+    setStemsRequiredError(false);
     mixerRef.current?.stop();
     setMixerLoaded(false);
     setMixerPlaying(false);
@@ -216,6 +264,25 @@ export const StudioView: React.FC<StudioViewProps> = ({
     }
   }, [activeId]);
 
+  const focusVocalTunePanel = () => {
+    if (typeof vocalTuneSectionRef.current?.scrollIntoView === 'function') {
+      vocalTuneSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    vocalTuneKeySelectRef.current?.focus();
+  };
+
+  useEffect(() => {
+    if (vocalTuneFocusSeq === 0) {
+      lastHandledFocusSeqRef.current = 0;
+      return;
+    }
+    if (detail && vocalTuneFocusSeq > 0 && vocalTuneFocusSeq !== lastHandledFocusSeqRef.current) {
+      lastHandledFocusSeqRef.current = vocalTuneFocusSeq;
+      focusVocalTunePanel();
+      onConsumeVocalTuneFocus?.();
+    }
+  }, [vocalTuneFocusSeq, detail, onConsumeVocalTuneFocus]);
+
   const activeCandidate = candidates[0] || null;
   const hasAllFourStems = Boolean(
     detail && STEM_NAMES.every((name) => detail.stems.some((s) => s.stem_name === name)),
@@ -276,11 +343,58 @@ export const StudioView: React.FC<StudioViewProps> = ({
     setBusyAction('discard');
     try {
       await api.tracks.discardCandidate(activeCandidate.id);
-      setNotice('Candidate repaint discarded; original track unchanged.');
+      setNotice(
+        activeCandidate.operation === 'vocal_tune'
+          ? 'Vocal Tune candidate discarded; original track unchanged.'
+          : 'Candidate repaint discarded; original track unchanged.',
+      );
       await onRefreshData();
       await loadTrackWorkbench(detail.id);
     } catch (err) {
       setError(extractErrorMessage(err, 'Failed to discard candidate'));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleVocalTuneSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detail) return;
+    setError(null);
+    setNotice(null);
+    setStemsRequiredError(false);
+    setBusyAction('vocal_tune');
+    try {
+      const tuned = await api.tracks.vocalTune(detail.id, {
+        key: vtKey,
+        scale: vtScale,
+        retune_speed: vtRetuneSpeed,
+        correction_strength: vtCorrectionStrength,
+        transpose_semitones: vtTranspose,
+        preserve_formants: vtPreserveFormants,
+        allow_full_track: !hasAllFourStems ? vtAllowFullTrack : false,
+        create_candidate: true,
+      });
+      const detectedInfo =
+        vtKey === 'Auto' && tuned.detected_key ? ` (detected ${tuned.detected_key})` : '';
+      setNotice(
+        `Vocal Tune candidate ready: ${tuned.applied_key} ${tuned.scale}${detectedInfo} · ${tuned.processing_ms} ms ($0 GPU). Audition A/B above to Commit or Discard.`,
+      );
+      await onRefreshData();
+      await loadTrackWorkbench(detail.id);
+    } catch (err) {
+      if (
+        err instanceof ApiError &&
+        (err.code === 'STEMS_REQUIRED' ||
+          (err.status === 409 && err.message.toLowerCase().includes('stem')))
+      ) {
+        setStemsRequiredError(true);
+        setError(
+          '4-stem separation is required before vocal tuning a full mix (STEMS_REQUIRED). Click Separate 4 Stems below or enable Direct Full-Track Tuning for solo vocals/acapella.',
+        );
+      } else {
+        setError(extractErrorMessage(err, 'Failed to run Vocal Tune'));
+      }
     } finally {
       setBusyAction(null);
     }
@@ -541,6 +655,20 @@ export const StudioView: React.FC<StudioViewProps> = ({
                   </button>
                 );
               }
+              if (id === 'tune') {
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busyAction !== null}
+                    onClick={focusVocalTunePanel}
+                  >
+                    <Sliders size={13} />
+                    <span>Vocal Tune</span>
+                  </button>
+                );
+              }
               if (!onRunPaletteAction) return null;
               return (
                 <button
@@ -605,11 +733,24 @@ export const StudioView: React.FC<StudioViewProps> = ({
               }}
             />
 
-            {/* A/B AUDITION BANNER WHEN A CANDIDATE REPAINT EXISTS */}
+            {/* A/B AUDITION BANNER WHEN A CANDIDATE EXISTS */}
             {activeCandidate && (
               <div className="banner banner-ok" data-testid="candidate-ab-bar">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                  <strong>Repaint Candidate Ready:</strong>
+                  <strong>
+                    {activeCandidate.operation === 'vocal_tune'
+                      ? 'Vocal Tune Candidate Ready:'
+                      : 'Repaint Candidate Ready:'}
+                  </strong>
+                  {activeCandidate.operation === 'vocal_tune' &&
+                    activeCandidate.edit_region_json?.applied_key && (
+                      <span className="badge badge-slate">
+                        {activeCandidate.edit_region_json.applied_key}
+                        {activeCandidate.edit_region_json.scale
+                          ? ` ${activeCandidate.edit_region_json.scale}`
+                          : ''}
+                      </span>
+                    )}
                   <div className="segmented" role="group" aria-label="A/B audition toggle">
                     <button
                       type="button"
@@ -769,6 +910,186 @@ export const StudioView: React.FC<StudioViewProps> = ({
                 </button>
               </form>
             </div>
+          </section>
+
+          {/* VOCAL TUNE ($0 GPU) */}
+          <section
+            ref={vocalTuneSectionRef}
+            className="card"
+            data-testid="studio-vocal-tune-panel"
+            aria-label="Vocal Tune"
+          >
+            <div className="card-header">
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <h2 className="card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <Sliders size={16} color="var(--accent)" />
+                    <span>Vocal Tune ($0 GPU)</span>
+                  </h2>
+                  <span className={`badge${hasAllFourStems ? ' badge-accent' : ' badge-slate'}`}>
+                    {hasAllFourStems ? 'Vocals Stem + 4-Stem Remix' : 'No Stems Yet'}
+                  </span>
+                </div>
+                <p className="page-subtitle" style={{ margin: 0 }}>
+                  {hasAllFourStems
+                    ? 'Tunes only the isolated vocals stem and cleanly remixes it with drums, bass, and other.'
+                    : 'Split 4 stems first for full-mix remixing, or enable Direct Full-Track Tuning for solo vocals / acapella.'}
+                </p>
+              </div>
+            </div>
+
+            {stemsRequiredError && !hasAllFourStems && (
+              <div className="banner banner-warn" role="status">
+                <span>
+                  Full-mix tracks require 4-stem separation before Vocal Tune so drums, bass, and instruments stay untouched. Separate 4 stems below or check <strong>Direct Full-Track Tuning</strong> for solo vocals.
+                </span>
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => void handleVocalTuneSubmit(e)}
+              style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+            >
+              <div className="grid-2" style={{ gap: 12 }}>
+                <label className="field">
+                  <span className="field-label">Key</span>
+                  <select
+                    ref={vocalTuneKeySelectRef}
+                    className="select"
+                    aria-label="Vocal Tune Key"
+                    value={vtKey}
+                    onChange={(e) => setVtKey(e.target.value as VocalTuneKey)}
+                  >
+                    {VOCAL_TUNE_KEYS.map((k) => (
+                      <option key={k} value={k}>
+                        {k}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="field">
+                  <span className="field-label">Scale</span>
+                  <select
+                    className="select"
+                    aria-label="Vocal Tune Scale"
+                    value={vtScale}
+                    onChange={(e) => setVtScale(e.target.value as VocalTuneScale)}
+                  >
+                    {VOCAL_TUNE_SCALES.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="grid-3" style={{ gap: 14 }}>
+                <label className="field">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span className="field-label">Retune Speed</span>
+                    <span className="mono" style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+                      {vtRetuneSpeed <= 0.05
+                        ? 'Hard'
+                        : vtRetuneSpeed >= 0.85
+                          ? 'Natural'
+                          : `${Math.round(vtRetuneSpeed * 100)}%`}
+                    </span>
+                  </div>
+                  <Slider
+                    value={vtRetuneSpeed}
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    ariaLabel="Retune Speed"
+                    onChange={setVtRetuneSpeed}
+                  />
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      fontSize: 11,
+                      color: 'var(--fg-muted)',
+                    }}
+                  >
+                    <span>Hard</span>
+                    <span>Natural</span>
+                  </div>
+                </label>
+
+                <label className="field">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span className="field-label">Correction Strength</span>
+                    <span className="mono" style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+                      {Math.round(vtCorrectionStrength * 100)}%
+                    </span>
+                  </div>
+                  <Slider
+                    value={vtCorrectionStrength}
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    ariaLabel="Correction Strength"
+                    onChange={setVtCorrectionStrength}
+                  />
+                </label>
+
+                <label className="field">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span className="field-label">Transpose</span>
+                    <span className="mono" style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+                      {vtTranspose > 0 ? `+${vtTranspose} st` : `${vtTranspose} st`}
+                    </span>
+                  </div>
+                  <Slider
+                    value={vtTranspose}
+                    min={-12}
+                    max={12}
+                    step={1}
+                    tone="slate"
+                    ariaLabel="Transpose Semitones"
+                    onChange={setVtTranspose}
+                  />
+                </label>
+              </div>
+
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 18, alignItems: 'center' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13.5, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    aria-label="Preserve Formants"
+                    checked={vtPreserveFormants}
+                    onChange={(e) => setVtPreserveFormants(e.target.checked)}
+                  />
+                  <span>Preserve Formants (natural vocal timbre)</span>
+                </label>
+
+                {!hasAllFourStems && (
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13.5, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      aria-label="Direct Full-Track Tuning"
+                      checked={vtAllowFullTrack}
+                      onChange={(e) => setVtAllowFullTrack(e.target.checked)}
+                    />
+                    <span>Direct Full-Track Tuning (Solo Vocal / Acapella)</span>
+                  </label>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  data-testid="studio-vocal-tune-submit"
+                  disabled={busyAction !== null}
+                >
+                  <Sliders size={14} />
+                  <span>{busyAction === 'vocal_tune' ? 'Tuning Vocals…' : 'Run Vocal Tune'}</span>
+                </button>
+              </div>
+            </form>
           </section>
 
           {/* 4-STEM DEMUCS MIXER */}
