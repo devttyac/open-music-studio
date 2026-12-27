@@ -47,7 +47,17 @@ export function slugifyHeading(text: string): string {
 
 export function formatEngineProvenance(engineId: string | null | undefined): string {
   const id = (engineId || '').trim();
-  if (!id || id.toLowerCase() === 'ace-step-1.5') {
+  const lower = id.toLowerCase();
+  if (lower === 'oms-dsp-vocal-tune') {
+    return 'DSP · Vocal Tune';
+  }
+  if (lower === 'oms-dsp-reverse') {
+    return 'DSP · Reverse Audio';
+  }
+  if (lower.startsWith('oms-dsp-')) {
+    return `DSP · ${id}`;
+  }
+  if (!id || lower === 'ace-step-1.5') {
     return 'AI · ACE-Step 1.5';
   }
   return `AI · ${id}`;

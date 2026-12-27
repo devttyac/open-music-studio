@@ -7,7 +7,7 @@
  */
 
 import React, { useEffect, useRef, useState } from 'react';
-import { Mic, Play, Sparkles, Square, Trash2, Upload } from 'lucide-react';
+import { Mic, Play, Sliders, Sparkles, Square, Trash2, Upload } from 'lucide-react';
 import { api } from '../api/client';
 import {
   type AudioDeviceInfo,
@@ -16,9 +16,41 @@ import {
   enumerateAudioDevices,
   subscribeDeviceChanges,
 } from '../audio/engine';
-import type { AudioSeedOut, UserProfileOut } from '../types/api';
+import type {
+  AudioSeedOut,
+  UserProfileOut,
+  VocalTuneKey,
+  VocalTuneScale,
+} from '../types/api';
 import { extractErrorMessage, formatBytes, formatDateTime, formatTimecode } from '../utils/format';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { Slider } from '../components/Slider';
+
+const SEED_TUNE_KEYS: readonly VocalTuneKey[] = [
+  'Auto',
+  'C',
+  'C#',
+  'D',
+  'D#',
+  'E',
+  'F',
+  'F#',
+  'G',
+  'G#',
+  'A',
+  'A#',
+  'B',
+];
+
+const SEED_TUNE_SCALES: readonly VocalTuneScale[] = [
+  'Major',
+  'Minor',
+  'Chromatic',
+  'Pentatonic Major',
+  'Pentatonic Minor',
+  'Dorian',
+  'Mixolydian',
+];
 
 export interface SeedsVoicesViewProps {
   user: UserProfileOut;
@@ -51,6 +83,16 @@ export const SeedsVoicesView: React.FC<SeedsVoicesViewProps> = ({
   const [micTitle, setMicTitle] = useState('Mic Vocal Idea');
 
   const [previewSeedId, setPreviewSeedId] = useState<string | null>(null);
+  const [tuningSeedId, setTuningSeedId] = useState<string | null>(null);
+  const [seedTuneKey, setSeedTuneKey] = useState<VocalTuneKey>('Auto');
+  const [seedTuneScale, setSeedTuneScale] = useState<VocalTuneScale>('Major');
+  const [seedTuneSpeed, setSeedTuneSpeed] = useState(0.25);
+  const [seedTuneStrength, setSeedTuneStrength] = useState(0.85);
+  const [seedTuneTranspose, setSeedTuneTranspose] = useState(0);
+  const [seedTuneFormants, setSeedTuneFormants] = useState(true);
+  const [seedTuneTitle, setSeedTuneTitle] = useState('');
+  const [tuningSeedBusy, setTuningSeedBusy] = useState(false);
+
   const [deleteTarget, setDeleteTarget] = useState<AudioSeedOut | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -180,6 +222,52 @@ export const SeedsVoicesView: React.FC<SeedsVoicesViewProps> = ({
       setError(extractErrorMessage(err, 'Failed to delete audio seed'));
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handleToggleSeedTunePanel = (seed: AudioSeedOut) => {
+    if (tuningSeedId === seed.id) {
+      setTuningSeedId(null);
+      return;
+    }
+    setTuningSeedId(seed.id);
+    setSeedTuneKey('Auto');
+    setSeedTuneScale('Major');
+    setSeedTuneSpeed(0.25);
+    setSeedTuneStrength(0.85);
+    setSeedTuneTranspose(0);
+    setSeedTuneFormants(true);
+    setSeedTuneTitle('');
+  };
+
+  const handleSubmitSeedVocalTune = async (e: React.FormEvent, seed: AudioSeedOut) => {
+    e.preventDefault();
+    if (!user.quota.can_use_covers) return;
+    setError(null);
+    setNotice(null);
+    setTuningSeedBusy(true);
+    try {
+      const created = await api.seeds.vocalTune(seed.id, {
+        key: seedTuneKey,
+        scale: seedTuneScale,
+        retune_speed: seedTuneSpeed,
+        correction_strength: seedTuneStrength,
+        transpose_semitones: seedTuneTranspose,
+        preserve_formants: seedTuneFormants,
+        title: seedTuneTitle.trim() || null,
+      });
+      await onRefreshSeeds();
+      setTuningSeedId(null);
+      setPreviewSeedId(created.id);
+      const detectedInfo =
+        seedTuneKey === 'Auto' && created.detected_key ? ` (detected ${created.detected_key})` : '';
+      setNotice(
+        `Created tuned seed "${created.title}" in ${created.applied_key} ${created.scale}${detectedInfo}. Preview below or click Use as Cover Seed.`,
+      );
+    } catch (err) {
+      setError(extractErrorMessage(err, 'Failed to vocal-tune audio seed'));
+    } finally {
+      setTuningSeedBusy(false);
     }
   };
 
@@ -383,6 +471,16 @@ export const SeedsVoicesView: React.FC<SeedsVoicesViewProps> = ({
                           </button>
                           <button
                             type="button"
+                            className="btn btn-sm"
+                            aria-label={`Vocal Tune ${seed.title}`}
+                            disabled={!user.quota.can_use_covers || tuningSeedBusy}
+                            onClick={() => handleToggleSeedTunePanel(seed)}
+                          >
+                            <Sliders size={13} />
+                            <span>Tune</span>
+                          </button>
+                          <button
+                            type="button"
                             className="btn btn-sm btn-slate"
                             onClick={() => onUseSeedForCover(seed.id)}
                           >
@@ -400,6 +498,179 @@ export const SeedsVoicesView: React.FC<SeedsVoicesViewProps> = ({
                         </div>
                       </td>
                     </tr>
+                    {tuningSeedId === seed.id && (
+                      <tr>
+                        <td colSpan={6}>
+                          <form
+                            data-testid={`seed-vocal-tune-panel-${seed.id}`}
+                            onSubmit={(e) => void handleSubmitSeedVocalTune(e, seed)}
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 12,
+                              padding: 12,
+                              border: '1px solid var(--border)',
+                              borderRadius: 10,
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                              <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13.5 }}>
+                                <Sliders size={14} color="var(--accent)" />
+                                <span>Vocal Tune Seed: {seed.title}</span>
+                              </strong>
+                              <span className="badge badge-slate">Non-destructive · $0 GPU</span>
+                            </div>
+
+                            <div className="grid-3" style={{ gap: 10 }}>
+                              <label className="field">
+                                <span className="field-label">Key</span>
+                                <select
+                                  className="select"
+                                  aria-label="Seed Vocal Tune Key"
+                                  value={seedTuneKey}
+                                  onChange={(e) => setSeedTuneKey(e.target.value as VocalTuneKey)}
+                                >
+                                  {SEED_TUNE_KEYS.map((k) => (
+                                    <option key={k} value={k}>
+                                      {k}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+
+                              <label className="field">
+                                <span className="field-label">Scale</span>
+                                <select
+                                  className="select"
+                                  aria-label="Seed Vocal Tune Scale"
+                                  value={seedTuneScale}
+                                  onChange={(e) => setSeedTuneScale(e.target.value as VocalTuneScale)}
+                                >
+                                  {SEED_TUNE_SCALES.map((s) => (
+                                    <option key={s} value={s}>
+                                      {s}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+
+                              <label className="field">
+                                <span className="field-label">Output Title (optional)</span>
+                                <input
+                                  type="text"
+                                  className="input"
+                                  aria-label="Tuned Seed Title"
+                                  maxLength={160}
+                                  placeholder={`${seed.title} (Tuned)`}
+                                  value={seedTuneTitle}
+                                  onChange={(e) => setSeedTuneTitle(e.target.value)}
+                                />
+                              </label>
+                            </div>
+
+                            <div className="grid-3" style={{ gap: 12 }}>
+                              <label className="field">
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                  <span className="field-label">Retune Speed</span>
+                                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>
+                                    {seedTuneSpeed <= 0.05
+                                      ? 'Hard'
+                                      : seedTuneSpeed >= 0.85
+                                        ? 'Natural'
+                                        : `${Math.round(seedTuneSpeed * 100)}%`}
+                                  </span>
+                                </div>
+                                <Slider
+                                  value={seedTuneSpeed}
+                                  min={0}
+                                  max={1}
+                                  step={0.05}
+                                  ariaLabel="Seed Retune Speed"
+                                  onChange={setSeedTuneSpeed}
+                                />
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    justifyContent: 'space-between',
+                                    fontSize: 11,
+                                    color: 'var(--fg-muted)',
+                                  }}
+                                >
+                                  <span>Hard</span>
+                                  <span>Natural</span>
+                                </div>
+                              </label>
+
+                              <label className="field">
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                  <span className="field-label">Correction Strength</span>
+                                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>
+                                    {Math.round(seedTuneStrength * 100)}%
+                                  </span>
+                                </div>
+                                <Slider
+                                  value={seedTuneStrength}
+                                  min={0}
+                                  max={1}
+                                  step={0.05}
+                                  ariaLabel="Seed Correction Strength"
+                                  onChange={setSeedTuneStrength}
+                                />
+                              </label>
+
+                              <label className="field">
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                  <span className="field-label">Transpose</span>
+                                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>
+                                    {seedTuneTranspose > 0 ? `+${seedTuneTranspose} st` : `${seedTuneTranspose} st`}
+                                  </span>
+                                </div>
+                                <Slider
+                                  value={seedTuneTranspose}
+                                  min={-12}
+                                  max={12}
+                                  step={1}
+                                  tone="slate"
+                                  ariaLabel="Seed Transpose Semitones"
+                                  onChange={setSeedTuneTranspose}
+                                />
+                              </label>
+                            </div>
+
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+                                <input
+                                  type="checkbox"
+                                  aria-label="Seed Preserve Formants"
+                                  checked={seedTuneFormants}
+                                  onChange={(e) => setSeedTuneFormants(e.target.checked)}
+                                />
+                                <span>Preserve Formants</span>
+                              </label>
+
+                              <div style={{ display: 'flex', gap: 8 }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  disabled={tuningSeedBusy}
+                                  onClick={() => setTuningSeedId(null)}
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="submit"
+                                  className="btn btn-sm btn-primary"
+                                  disabled={tuningSeedBusy || !user.quota.can_use_covers}
+                                >
+                                  <Sliders size={13} />
+                                  <span>{tuningSeedBusy ? 'Tuning Seed…' : 'Create Tuned Seed'}</span>
+                                </button>
+                              </div>
+                            </div>
+                          </form>
+                        </td>
+                      </tr>
+                    )}
                     {previewSeedId === seed.id && (
                       <tr>
                         <td colSpan={6}>

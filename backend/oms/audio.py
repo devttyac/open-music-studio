@@ -71,6 +71,25 @@ class AudioValidationError(ValueError):
     """Raised when uploaded audio fails magic-byte, duration, or codec verification."""
 
 
+AUDIO_DSP_SEMAPHORE = asyncio.Semaphore(2)
+_USER_QUOTA_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def get_user_quota_lock(user_id: str) -> asyncio.Lock:
+    """Return a bounded per-user asyncio lock shared across DSP endpoints."""
+    if len(_USER_QUOTA_LOCKS) > 1024:
+        for uid in list(_USER_QUOTA_LOCKS.keys()):
+            if not _USER_QUOTA_LOCKS[uid].locked():
+                _USER_QUOTA_LOCKS.pop(uid, None)
+            if len(_USER_QUOTA_LOCKS) <= 512:
+                break
+    lock = _USER_QUOTA_LOCKS.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _USER_QUOTA_LOCKS[user_id] = lock
+    return lock
+
+
 def detect_audio_mime_from_magic(header: bytes) -> str:
     """Validate strict audio magic bytes and reject HTML/SVG/PHP/executables/polyglots."""
     if not header or len(header) < 12:

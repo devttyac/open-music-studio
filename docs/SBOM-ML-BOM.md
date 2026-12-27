@@ -31,7 +31,7 @@
 
 ## 3. Core Software Dependencies Summary
 
-- **Backend (`backend/pyproject.toml`):** FastAPI, Uvicorn, SQLAlchemy 2.0 (async), Alembic, `aiosqlite` (and optional `asyncpg`), Pydantic v2, `argon2-cffi`, `pyotp`, `cryptography`, `python-multipart`, `prometheus-client`, `httpx`. All direct runtime dependencies are exact-pinned (`==`).
+- **Backend (`backend/pyproject.toml`):** FastAPI, Uvicorn, SQLAlchemy 2.0 (async), Alembic, `aiosqlite` (and optional `asyncpg`), Pydantic v2, `argon2-cffi`, `pyotp`, `cryptography`, `python-multipart`, `prometheus-client`, `httpx`, `websockets`, and `numpy==2.5.5` (exact-pinned CPU DSP runtime dependency for Vocal Tune with prebuilt `manylinux` wheels for `x86_64`/`aarch64` on Python 3.12+). All direct runtime dependencies are exact-pinned (`==`).
 - **Worker (`worker/pyproject.toml`):** `httpx==0.28.1`, `pydantic==2.11.3`, `pytest==8.3.5` (`[dev]`), `demucs==4.0.1` (`[gpu]`), plus commit-pinned ACE-Step 1.5 inside Colab.
 - **Frontend (`frontend/package.json` + `package-lock.json`):** React, TypeScript, Vite, Vitest, Testing Library, Playwright (dev/E2E). Installed deterministically via `npm ci`.
 

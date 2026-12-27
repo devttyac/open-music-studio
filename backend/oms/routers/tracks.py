@@ -10,7 +10,7 @@ import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
@@ -18,9 +18,11 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from oms.audio import (
+    AUDIO_DSP_SEMAPHORE,
     AudioValidationError,
     build_range_audio_response,
     compute_waveform_peaks_sync,
+    get_user_quota_lock,
     reverse_wav_to_file,
 )
 from oms.audit import append_audit_event
@@ -49,30 +51,24 @@ from oms.schemas import (
     TrackOut,
     TrackStemOut,
     TrackUpdate,
+    VocalTuneRequest,
+    VocalTuneTrackOut,
 )
 from oms.security import build_struq_envelope, sanitize_untrusted_text
 from oms.sse import SSEBroker
 from oms.storage import StorageManager
+from oms.vocal_tune import (
+    VocalTuneParams,
+    VocalTuneResult,
+    vocal_tune_stems_remix_to_file,
+    vocal_tune_wav_to_file,
+)
 
 router = APIRouter(prefix="/api/tracks", tags=["tracks"])
 
 _VALID_STEMS = frozenset({"vocals", "drums", "bass", "other"})
-_AUDIO_DSP_SEMAPHORE = asyncio.Semaphore(2)
-_USER_QUOTA_LOCKS: dict[str, asyncio.Lock] = {}
-
-
-def _get_user_quota_lock(user_id: str) -> asyncio.Lock:
-    if len(_USER_QUOTA_LOCKS) > 1024:
-        for uid in list(_USER_QUOTA_LOCKS.keys()):
-            if not _USER_QUOTA_LOCKS[uid].locked():
-                _USER_QUOTA_LOCKS.pop(uid, None)
-            if len(_USER_QUOTA_LOCKS) <= 512:
-                break
-    lock = _USER_QUOTA_LOCKS.get(user_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _USER_QUOTA_LOCKS[user_id] = lock
-    return lock
+_AUDIO_DSP_SEMAPHORE = AUDIO_DSP_SEMAPHORE
+_get_user_quota_lock = get_user_quota_lock
 
 
 def _escape_like_pattern(raw: str) -> str:
@@ -900,4 +896,286 @@ async def export_track_midi(
             "X-OMS-MIDI-Engine": engine,
             "X-OMS-MIDI-Notes": str(note_count),
         },
+    )
+
+
+@router.post("/{track_id}/vocal-tune", response_model=VocalTuneTrackOut, status_code=status.HTTP_201_CREATED)
+async def vocal_tune_track(
+    track_id: str,
+    request: Request,
+    body: VocalTuneRequest = VocalTuneRequest(),
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageManager = Depends(get_storage),
+    sse_broker: SSEBroker = Depends(get_sse_broker),
+) -> VocalTuneTrackOut:
+    """Pitch-correct an owned ready track locally ($0 GPU), preferring its vocals stem + 4-stem remix."""
+    track = assert_owned(await db.get(Track, track_id), ctx.user, "Track")
+    if track.status == "deleted":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Track not found")
+    if track.status != "ready":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only ready tracks can be vocal-tuned",
+        )
+
+    stem_rows = (
+        await db.execute(
+            select(TrackStem).where(
+                TrackStem.track_id == track.id,
+                TrackStem.owner_user_id == ctx.user.id,
+            )
+        )
+    ).scalars().all()
+    stem_map: dict[str, TrackStem] = {
+        s.stem_name: s for s in stem_rows if s.stem_name in _VALID_STEMS
+    }
+    stem_paths: dict[str, Path] = {}
+    for stem_name in _VALID_STEMS:
+        stem_row = stem_map.get(stem_name)
+        if stem_row is not None:
+            candidate_path = storage.resolve_safe(stem_row.storage_rel_path)
+            if candidate_path.exists() and candidate_path.is_file():
+                stem_paths[stem_name] = candidate_path
+
+    has_all_four_stems = len(stem_paths) == 4
+    src_path: Path | None = None
+    if has_all_four_stems:
+        source_mode: Literal["stems_remix", "full_track"] = "stems_remix"
+    else:
+        if not body.allow_full_track:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "STEMS_REQUIRED",
+                    "message": (
+                        "4-stem separation is required before vocal tuning a full mix, "
+                        "or enable direct full-track tuning for solo vocals/acapella."
+                    ),
+                },
+            )
+        source_mode = "full_track"
+        src_path = storage.resolve_safe(track.audio_wav_path)
+        if not src_path.exists() or not src_path.is_file():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Track audio file not found")
+
+    dsp_params = VocalTuneParams(
+        key=body.key,
+        scale=body.scale,
+        retune_speed=body.retune_speed,
+        correction_strength=body.correction_strength,
+        transpose_semitones=body.transpose_semitones,
+        preserve_formants=body.preserve_formants,
+    )
+
+    new_track_id = new_uuid()
+    wav_rel = storage.track_rel_path(ctx.user.id, new_track_id, ext=".wav")
+    peaks_rel = storage.peaks_rel_path(ctx.user.id, new_track_id)
+    dest_wav = storage.resolve_safe(wav_rel)
+    written_rels: list[str] = []
+    cancel_event = threading.Event()
+    user_lock = get_user_quota_lock(ctx.user.id)
+
+    async with user_lock:
+        async with AUDIO_DSP_SEMAPHORE:
+            await enforce_storage_quota(
+                db, user=ctx.user, quota=ctx.quota, incoming_bytes=int(track.size_bytes or 0) + 16384
+            )
+            deadline = time.monotonic() + 25.0
+            worker_task: asyncio.Task[VocalTuneResult] | None = None
+            aborted = False
+
+            def _cleanup_late_output(task: asyncio.Task[VocalTuneResult]) -> None:
+                try:
+                    task.exception()
+                except BaseException:
+                    pass
+                if aborted:
+                    storage.delete_rel_path(wav_rel)
+
+            try:
+                if source_mode == "stems_remix":
+                    worker_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            vocal_tune_stems_remix_to_file,
+                            stem_paths["vocals"],
+                            stem_paths["drums"],
+                            stem_paths["bass"],
+                            stem_paths["other"],
+                            dest_wav,
+                            dsp_params,
+                            cancel_event=cancel_event,
+                            deadline_monotonic=deadline,
+                        )
+                    )
+                else:
+                    assert src_path is not None
+                    worker_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            vocal_tune_wav_to_file,
+                            src_path,
+                            dest_wav,
+                            dsp_params,
+                            cancel_event=cancel_event,
+                            deadline_monotonic=deadline,
+                        )
+                    )
+                worker_task.add_done_callback(_cleanup_late_output)
+                result = await asyncio.wait_for(asyncio.shield(worker_task), timeout=25.0)
+                written_rels.append(wav_rel)
+            except AudioValidationError as exc:
+                aborted = True
+                storage.delete_rel_path(wav_rel)
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=str(exc),
+                ) from exc
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                aborted = True
+                cancel_event.set()
+                storage.delete_rel_path(wav_rel)
+                raise HTTPException(
+                    status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                    detail="Vocal tuning timed out",
+                ) from exc
+            except asyncio.CancelledError:
+                aborted = True
+                cancel_event.set()
+                storage.delete_rel_path(wav_rel)
+                raise
+            finally:
+                cancel_event.set()
+
+            try:
+                peaks_payload = await asyncio.to_thread(compute_waveform_peaks_sync, dest_wav, 256)
+                peaks_bytes = json.dumps(peaks_payload, separators=(",", ":")).encode("utf-8")
+                await enforce_storage_quota(
+                    db,
+                    user=ctx.user,
+                    quota=ctx.quota,
+                    incoming_bytes=result.size_bytes + len(peaks_bytes),
+                )
+                await asyncio.to_thread(storage.write_bytes_atomic, peaks_rel, peaks_bytes)
+                written_rels.append(peaks_rel)
+
+                now = utcnow()
+                job = Job(
+                    owner_user_id=ctx.user.id,
+                    workspace_id=track.workspace_id,
+                    job_type="vocal_tune",
+                    engine_id="oms-dsp-vocal-tune",
+                    status="completed",
+                    payload_json={
+                        "parent_track_id": track.id,
+                        "source_mode": source_mode,
+                        "key": body.key,
+                        "scale": body.scale,
+                        "retune_speed": body.retune_speed,
+                        "correction_strength": body.correction_strength,
+                        "transpose_semitones": body.transpose_semitones,
+                        "preserve_formants": body.preserve_formants,
+                        "create_candidate": body.create_candidate,
+                    },
+                    estimated_cu=0.0,
+                    total_ms=result.processing_ms,
+                    created_at=now,
+                    claimed_at=now,
+                    completed_at=now,
+                )
+                db.add(job)
+                await db.flush()
+
+                base_title = sanitize_untrusted_text(track.title, 146) or "Track"
+                new_track = Track(
+                    id=new_track_id,
+                    owner_user_id=ctx.user.id,
+                    workspace_id=track.workspace_id,
+                    job_id=job.id,
+                    parent_track_id=track.id,
+                    parent_seed_id=track.parent_seed_id,
+                    operation="vocal_tune",
+                    status="candidate" if body.create_candidate else "ready",
+                    title=f"{base_title} (Tuned)",
+                    lyrics=sanitize_untrusted_text(track.lyrics, 8000) if track.lyrics else None,
+                    style_prompt=sanitize_untrusted_text(track.style_prompt, 2000) if track.style_prompt else None,
+                    exclude_style=sanitize_untrusted_text(track.exclude_style, 500) if track.exclude_style else None,
+                    bpm=track.bpm,
+                    duration_sec=result.duration_sec,
+                    seed_value=track.seed_value,
+                    engine_id="oms-dsp-vocal-tune",
+                    edit_region_json={
+                        "applied_key": result.applied_key,
+                        "detected_key": result.detected_key,
+                        "scale": body.scale,
+                        "retune_speed": body.retune_speed,
+                        "correction_strength": body.correction_strength,
+                        "transpose_semitones": body.transpose_semitones,
+                        "preserve_formants": body.preserve_formants,
+                        "source_mode": source_mode,
+                        "voiced_ratio": result.voiced_ratio,
+                        "processing_ms": result.processing_ms,
+                    },
+                    audio_wav_path=wav_rel,
+                    peaks_rel_path=peaks_rel,
+                    size_bytes=result.size_bytes,
+                )
+                db.add(new_track)
+                if source_mode == "stems_remix":
+                    for stem_name in _VALID_STEMS:
+                        stem_map[stem_name].last_accessed_at = now
+                await db.commit()
+            except BaseException:
+                await db.rollback()
+                for rel in written_rels:
+                    storage.delete_rel_path(rel)
+                raise
+
+    await append_audit_event(
+        db,
+        actor_user_id=ctx.user.id,
+        action="track.vocal_tuned",
+        target_type="track",
+        target_id=new_track.id,
+        ip_address=get_client_ip(request),
+        correlation_id=get_correlation_id(request),
+        metadata={
+            "parent_track_id": track.id,
+            "size_bytes": result.size_bytes,
+            "source_mode": source_mode,
+            "detected_key": result.detected_key,
+            "applied_key": result.applied_key,
+            "scale": body.scale,
+            "candidate": body.create_candidate,
+        },
+    )
+    await db.refresh(new_track)
+    sse_broker.publish(
+        ctx.user.id,
+        "job_update",
+        {
+            "job_id": job.id,
+            "status": "completed",
+            "track_id": new_track.id,
+            "operation": "vocal_tune",
+        },
+    )
+    if new_track.status == "ready":
+        sse_broker.publish(
+            ctx.user.id,
+            "track_ready",
+            {
+                "track_id": new_track.id,
+                "operation": "vocal_tune",
+                "title": new_track.title,
+            },
+        )
+
+    base = TrackOut.model_validate(new_track).model_dump()
+    return VocalTuneTrackOut(
+        **base,
+        detected_key=result.detected_key,
+        applied_key=result.applied_key,
+        scale=result.scale,
+        source_mode=source_mode,
+        processing_ms=result.processing_ms,
     )

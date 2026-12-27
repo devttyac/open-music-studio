@@ -17,6 +17,7 @@ import {
   PinOff,
   RotateCcw,
   Scissors,
+  Sliders,
   Sparkles,
   Wand2,
   X,
@@ -26,6 +27,7 @@ import type { TrackOut } from '../types/api';
 export type StudioActionId =
   | 'reverse'
   | 'midi'
+  | 'tune'
   | 'cover'
   | 'repaint'
   | 'extend'
@@ -67,6 +69,15 @@ export const STUDIO_ACTIONS: readonly StudioActionItem[] = [
     category: 'Track',
     requiresTrack: true,
     costHint: 'VPS · .mid',
+  },
+  {
+    id: 'tune',
+    slash: '/tune',
+    label: 'Vocal Tune',
+    description: 'Pitch-correct vocals with scale quantization & formant preservation ($0 GPU)',
+    category: 'Track',
+    requiresTrack: true,
+    costHint: 'VPS · DSP',
   },
   {
     id: 'cover',
@@ -189,6 +200,8 @@ export function getActionIcon(id: StudioActionId): React.ReactNode {
       return <RotateCcw size={14} />;
     case 'midi':
       return <FileMusic size={14} />;
+    case 'tune':
+      return <Sliders size={14} />;
     case 'cover':
       return <Copy size={14} />;
     case 'repaint':
