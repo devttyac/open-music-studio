@@ -47,12 +47,17 @@ export interface BatchQueueViewProps {
 }
 
 export const BatchQueueView: React.FC<BatchQueueViewProps> = ({ user, workspaceId, refreshSignal }) => {
+  const isAdmin = user.role === 'admin';
   const [batches, setBatches] = useState<BatchJobOut[]>([]);
   const [name, setName] = useState('Studio Batch Run');
   const [format, setFormat] = useState<'json' | 'csv'>('json');
   const [payloadText, setPayloadText] = useState(SAMPLE_JSON);
-  const [autoShutdownGpu, setAutoShutdownGpu] = useState(true);
+  const [autoShutdownGpu, setAutoShutdownGpu] = useState(isAdmin);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    setAutoShutdownGpu(isAdmin);
+  }, [isAdmin]);
   const [busyBatchId, setBusyBatchId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -95,7 +100,7 @@ export const BatchQueueView: React.FC<BatchQueueViewProps> = ({ user, workspaceI
           workspace_id: workspaceId,
           name: name.trim() || 'JSON Batch',
           source_format: 'json',
-          auto_shutdown_gpu: autoShutdownGpu,
+          auto_shutdown_gpu: isAdmin ? autoShutdownGpu : false,
           items: parsed as BatchItemSpec[],
         });
         setNotice(`Created batch "${created.name}" with ${created.total_items} queued jobs.`);
@@ -104,7 +109,7 @@ export const BatchQueueView: React.FC<BatchQueueViewProps> = ({ user, workspaceI
           workspace_id: workspaceId,
           name: name.trim() || 'CSV Batch',
           source_format: 'csv',
-          auto_shutdown_gpu: autoShutdownGpu,
+          auto_shutdown_gpu: isAdmin ? autoShutdownGpu : false,
           csv_text: payloadText,
         });
         setNotice(`Created CSV batch "${created.name}" with ${created.total_items} queued jobs.`);
@@ -201,24 +206,26 @@ export const BatchQueueView: React.FC<BatchQueueViewProps> = ({ user, workspaceI
             />
           </label>
 
-          <label
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 8,
-              alignSelf: 'end',
-              paddingBottom: 9,
-              cursor: 'pointer',
-              fontSize: 13,
-            }}
-          >
-            <input
-              type="checkbox"
-              checked={autoShutdownGpu}
-              onChange={(e) => setAutoShutdownGpu(e.target.checked)}
-            />
-            <span>Auto-drain &amp; shut down GPU worker when batch finishes</span>
-          </label>
+          {isAdmin && (
+            <label
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 8,
+                alignSelf: 'end',
+                paddingBottom: 9,
+                cursor: 'pointer',
+                fontSize: 13,
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={autoShutdownGpu}
+                onChange={(e) => setAutoShutdownGpu(e.target.checked)}
+              />
+              <span>Auto-drain &amp; shut down GPU worker when batch finishes</span>
+            </label>
+          )}
         </div>
 
         <label className="field">

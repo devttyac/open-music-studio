@@ -134,6 +134,33 @@ jobs:
           path: sbom/*.cdx.json
           if-no-files-found: warn
 
+      - name: Validate Nginx configs & Docker Compose profiles
+        run: |
+          trap 'rm -rf /tmp/oms-ci-certs /tmp/oms-ci-compose' EXIT
+          mkdir -p /tmp/oms-ci-certs /tmp/oms-ci-compose
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout /tmp/oms-ci-certs/privkey.pem \
+            -out /tmp/oms-ci-certs/fullchain.pem \
+            -days 1 -subj "/CN=localhost"
+          chmod 644 /tmp/oms-ci-certs/privkey.pem /tmp/oms-ci-certs/fullchain.pem
+          docker run --rm --add-host app:127.0.0.1 \
+            -v "${GITHUB_WORKSPACE}/infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" \
+            -v /tmp/oms-ci-certs:/etc/nginx/certs:ro \
+            nginxinc/nginx-unprivileged:1.27.4-alpine@sha256:62a904036bfc0e4a4f2b556e34cbf17bc136b47fde8cdb4628762725f48c5782 \
+            nginx -t
+          docker run --rm --add-host app:127.0.0.1 \
+            -v "${GITHUB_WORKSPACE}/infra/nginx/nginx-external.conf:/etc/nginx/nginx.conf:ro" \
+            nginxinc/nginx-unprivileged:1.27.4-alpine@sha256:62a904036bfc0e4a4f2b556e34cbf17bc136b47fde8cdb4628762725f48c5782 \
+            nginx -t
+          cp "${GITHUB_WORKSPACE}/.env.example" /tmp/oms-ci-compose/.env
+          docker compose \
+            -f "${GITHUB_WORKSPACE}/docker-compose.yml" \
+            --project-directory /tmp/oms-ci-compose \
+            --env-file /tmp/oms-ci-compose/.env \
+            --profile tailscale \
+            --profile tailscale-external \
+            config -q
+
       - name: Trivy Dockerfile & Compose IaC security scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -175,7 +202,14 @@ jobs:
                       findings.append(f"Potential secret token in {p}")
 
           # Validate JSON & notebook syntax
-          for rel in ("worker/colab_worker.ipynb", "frontend/public/brand/manifest.webmanifest", "infra/tailscale/acl-template.json"):
+          for rel in (
+              "worker/colab_worker.ipynb",
+              "frontend/public/brand/manifest.webmanifest",
+              "infra/tailscale/acl-template.json",
+              "infra/tailscale/acl-external-sharing.json",
+              "infra/tailscale/serve-private.json",
+              "infra/tailscale/serve-external.json",
+          ):
               json.loads((root / rel).read_text(encoding="utf-8"))
 
           assert not findings, "\n".join(findings)

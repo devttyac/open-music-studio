@@ -16,7 +16,7 @@ import {
   Trash2,
   UserPlus,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { ApiError, api } from '../api/client';
 import type {
   AdminUserOut,
   AuditEventOut,
@@ -80,14 +80,37 @@ export const AdminView: React.FC = () => {
     setAuditEvents(data);
   };
 
+  const isGenericGuestEdge404 = (err: unknown): boolean => {
+    if (!(err instanceof ApiError) || err.status !== 404) return false;
+    // Structured JSON 404 payloads from FastAPI set `detail` to an object/array or to a
+    // string equal to `err.message`, whereas non-JSON Nginx 404s set `message` to
+    // "Request failed with status 404" and `detail` to raw HTML/text (or null in unit mocks).
+    if (err.detail !== null && typeof err.detail === 'object') {
+      return false;
+    }
+    const msg = err.message.trim();
+    if (typeof err.detail === 'string' && err.detail.trim() === msg) {
+      return false;
+    }
+    if (!msg) return true;
+    return /^(request failed with status 404|404(\s+not found)?|not found)$/i.test(msg);
+  };
+
+  const formatAdminError = (err: unknown, fallback?: string): string => {
+    if (isGenericGuestEdge404(err)) {
+      return 'Admin endpoints are disabled on the external guest listener. Use the private studio URL.';
+    }
+    return extractErrorMessage(err, fallback);
+  };
+
   useEffect(() => {
     setError(null);
     if (tab === 'users') {
-      void loadUsers().catch((e) => setError(extractErrorMessage(e)));
+      void loadUsers().catch((e) => setError(formatAdminError(e)));
     } else if (tab === 'housekeeping') {
-      void loadPolicies().catch((e) => setError(extractErrorMessage(e)));
+      void loadPolicies().catch((e) => setError(formatAdminError(e)));
     } else {
-      void loadAudit().catch((e) => setError(extractErrorMessage(e)));
+      void loadAudit().catch((e) => setError(formatAdminError(e)));
     }
   }, [tab]);
 
@@ -109,7 +132,7 @@ export const AdminView: React.FC = () => {
       setNotice(`Created user ${created.email}. Mandatory MFA enrollment will trigger on first sign-in.`);
       await loadUsers();
     } catch (err) {
-      setError(extractErrorMessage(err, 'Failed to create user'));
+      setError(formatAdminError(err, 'Failed to create user'));
     } finally {
       setCreatingUser(false);
     }
@@ -127,7 +150,7 @@ export const AdminView: React.FC = () => {
       }
       await loadUsers();
     } catch (err) {
-      setError(extractErrorMessage(err));
+      setError(formatAdminError(err));
     }
   };
 
@@ -138,7 +161,7 @@ export const AdminView: React.FC = () => {
       setNotice(`Reset MFA for ${u.email}. User must re-enroll TOTP on next login.`);
       await loadUsers();
     } catch (err) {
-      setError(extractErrorMessage(err));
+      setError(formatAdminError(err));
     }
   };
 
@@ -154,7 +177,7 @@ export const AdminView: React.FC = () => {
       setQuotaDraft(null);
       await loadUsers();
     } catch (err) {
-      setError(extractErrorMessage(err, 'Failed to save quota'));
+      setError(formatAdminError(err, 'Failed to save quota'));
     } finally {
       setSavingQuota(false);
     }
@@ -171,7 +194,7 @@ export const AdminView: React.FC = () => {
       setNotice(`Updated retention policy "${policy.policy_key}".`);
       await loadPolicies();
     } catch (err) {
-      setError(extractErrorMessage(err, 'Failed to update retention policy'));
+      setError(formatAdminError(err, 'Failed to update retention policy'));
     }
   };
 
@@ -184,7 +207,7 @@ export const AdminView: React.FC = () => {
       setDryRunResult(preview);
       setCleanupDialogOpen(true);
     } catch (err) {
-      setError(extractErrorMessage(err, 'Failed to run housekeeping dry-run preview'));
+      setError(formatAdminError(err, 'Failed to run housekeeping dry-run preview'));
     } finally {
       setCleanupBusy(false);
     }
@@ -202,7 +225,7 @@ export const AdminView: React.FC = () => {
       setNotice(`Housekeeping completed: reclaimed ${formatBytes(res.reclaimed_bytes)}.`);
       await loadPolicies();
     } catch (err) {
-      setError(extractErrorMessage(err, 'Failed to execute housekeeping cleanup'));
+      setError(formatAdminError(err, 'Failed to execute housekeeping cleanup'));
     } finally {
       setCleanupBusy(false);
     }
@@ -215,7 +238,7 @@ export const AdminView: React.FC = () => {
       const res = await api.admin.verifyAudit();
       setAuditVerify(res);
     } catch (err) {
-      setError(extractErrorMessage(err, 'Failed to verify audit hash chain'));
+      setError(formatAdminError(err, 'Failed to verify audit hash chain'));
     } finally {
       setVerifyingChain(false);
     }
@@ -682,7 +705,10 @@ export const AdminView: React.FC = () => {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              void loadAudit(auditActionFilter);
+              setError(null);
+              void loadAudit(auditActionFilter).catch((err) =>
+                setError(formatAdminError(err, 'Failed to filter audit log')),
+              );
             }}
             style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}
           >

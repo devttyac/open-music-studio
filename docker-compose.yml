@@ -31,7 +31,10 @@ services:
       - oms_internal
 
   nginx:
-    # Unprivileged non-root Nginx (listens on 8443 SSL for worker ingress & 8080 for Tailscale Studio).
+    # Unprivileged non-root Nginx (private control plane + public worker ingress):
+    #   :8443 (SSL <- host :443) — public worker ingress (`/api/worker/*` only)
+    #   :8080 (oms_internal)     — private Tailscale Studio + Admin + `/metrics`
+    # Strictly confined to `oms_internal`; never attached to `oms_external_edge`.
     image: nginxinc/nginx-unprivileged:1.27.4-alpine@sha256:62a904036bfc0e4a4f2b556e34cbf17bc136b47fde8cdb4628762725f48c5782
     restart: unless-stopped
     depends_on:
@@ -60,11 +63,43 @@ services:
     networks:
       - oms_internal
 
+  # Dedicated unprivileged Nginx guest listener (:8081 ONLY) for isolated external Node Sharing.
+  # Bridges `oms_external_edge` -> `app:8000` over `oms_internal` with ZERO host ports, ZERO TLS
+  # private keys mounted, and ZERO `:8080`/`:8443` listeners so `tailscale-external` can reach
+  # only `:8081` even under sidecar compromise.
+  nginx-external:
+    image: nginxinc/nginx-unprivileged:1.27.4-alpine@sha256:62a904036bfc0e4a4f2b556e34cbf17bc136b47fde8cdb4628762725f48c5782
+    profiles:
+      - tailscale-external
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    expose:
+      - "8081"
+    volumes:
+      - ./infra/nginx/nginx-external.conf:/etc/nginx/nginx.conf:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+      - /var/cache/nginx:rw,noexec,nosuid,size=64m
+      - /var/run:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: "1.0"
+    pids_limit: 128
+    networks:
+      - oms_internal
+      - oms_external_edge
+
   # Production private access sidecar (userspace networking — zero kernel capabilities required).
   # Enable with:
   #   docker compose --profile tailscale up -d
-  # Then bind Tailscale Serve exclusively over HTTPS to the private Nginx Studio port:
-  #   docker compose exec tailscale tailscale serve --bg http://nginx:8080
+  # Serve routing is configured declaratively via `/config/serve-private.json` (`http://nginx:8080`)
+  # so container recreates and Dockge updates preserve Tailscale Serve automatically.
   tailscale:
     image: tailscale/tailscale:v1.82.0@sha256:d26fc9bb035b0559900cc6f23506f6b1ddab61a690ffab4f5d84feceb3de811e
     profiles:
@@ -77,9 +112,17 @@ services:
       TS_HOSTNAME: ${TS_HOSTNAME:-open-music-studio}
       TS_EXTRA_ARGS: "--advertise-tags=tag:open-music-studio"
       TS_STATE_DIR: "/var/lib/tailscale"
+      TS_SERVE_CONFIG: "/config/serve-private.json"
       TS_USERSPACE: "true"
+      XDG_CACHE_HOME: "/tmp/.cache"
     volumes:
       - tailscale_state:/var/lib/tailscale
+      - ./infra/tailscale:/config:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+      - /run:rw,noexec,nosuid,size=16m
+      - /var/cache:rw,noexec,nosuid,size=16m
     cap_drop:
       - ALL
     security_opt:
@@ -91,6 +134,47 @@ services:
       - nginx
     networks:
       - oms_internal
+
+  # Optional isolated external-user Node Sharing sidecar (userspace networking, read-only rootfs).
+  # External guests connect from their own Tailscale accounts via Node Sharing to this single node
+  # and NEVER join the operator's personal tailnet. Isolated on `oms_external_edge` with zero
+  # network path to `app:8000`, `nginx:8080`, `nginx:8443`, or `postgres`; serves ONLY `nginx-external:8081`.
+  # Enable alongside private access with:
+  #   docker compose --profile tailscale --profile tailscale-external up -d
+  tailscale-external:
+    image: tailscale/tailscale:v1.82.0@sha256:d26fc9bb035b0559900cc6f23506f6b1ddab61a690ffab4f5d84feceb3de811e
+    profiles:
+      - tailscale-external
+    restart: unless-stopped
+    hostname: ${TS_EXTERNAL_HOSTNAME:-open-music-studio-guest}
+    environment:
+      # Set TS_EXTERNAL_AUTHKEY in .env (tagged `tag:oms-external`; never reuse TS_AUTHKEY).
+      TS_AUTHKEY: ${TS_EXTERNAL_AUTHKEY:-}
+      TS_HOSTNAME: ${TS_EXTERNAL_HOSTNAME:-open-music-studio-guest}
+      TS_EXTRA_ARGS: "--advertise-tags=tag:oms-external"
+      TS_STATE_DIR: "/var/lib/tailscale"
+      TS_SERVE_CONFIG: "/config/serve-external.json"
+      TS_USERSPACE: "true"
+      XDG_CACHE_HOME: "/tmp/.cache"
+    volumes:
+      - tailscale_external_state:/var/lib/tailscale
+      - ./infra/tailscale:/config:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+      - /run:rw,noexec,nosuid,size=16m
+      - /var/cache:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: "0.5"
+    pids_limit: 128
+    depends_on:
+      - nginx-external
+    networks:
+      - oms_external_edge
 
   # Optional PostgreSQL backend for operators opting out of default SQLite WAL.
   # Uncomment this block, set POSTGRES_PASSWORD and DATABASE_URL in .env, and start with:
@@ -121,7 +205,10 @@ services:
 networks:
   oms_internal:
     driver: bridge
+  oms_external_edge:
+    driver: bridge
 
 volumes:
   tailscale_state:
+  tailscale_external_state:
   # postgres_data:
