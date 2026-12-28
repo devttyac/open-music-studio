@@ -1,0 +1,59 @@
+title: "Studio Stems and Vocal Tune Walkthrough"
+slug: oms-studio-stems-vocal-tune
+presenter:
+  avatar_id: avatar-liam
+  voice_id: voice-crisp-analyst
+aspect_ratio: "16:9"
+fps: 30
+theme:
+  accent_color: "#c2410c"
+  background_color: "#1c1917"
+  surface_color: "#292524"
+  text_color: "#fafaf9"
+  bubble_style: circle
+intro:
+  enabled: true
+  subtitle: "Separate 4 stems and pitch-correct vocals locally"
+  duration_sec: 2.5
+outro:
+  enabled: true
+  headline: "Precise control without leaving the browser"
+  cta: "Save mix state or bounce a master WAV anytime"
+  duration_sec: 2.5
+scenes:
+  - id: open-studio-view
+    title: "Select a Track in Studio"
+    narration: "Navigate to Studio to inspect the active track waveform, run quick actions, and adjust stem mixing or vocal tuning settings."
+    url: "http://127.0.0.1:5173/"
+    actions:
+      - type: click
+        selector: "button.nav-btn:has-text('Studio')"
+        ms: 450
+    focus_selector: "[aria-label='Select track for Studio']"
+    zoom_scale: 1.15
+    callout: "Pick any ready track"
+    dock: bottom-right
+  - id: configure-vocal-tune
+    title: "Configure Scale-Locked Vocal Tune"
+    narration: "Vocal Tune runs locally on CPU DSP with zero GPU cost. Choose a key and scale, or keep Auto detection enabled, and preserve natural formants."
+    url: "http://127.0.0.1:5173/"
+    actions:
+      - type: scroll
+        selector: "[data-testid='studio-vocal-tune-panel']"
+        ms: 400
+    focus_selector: "[data-testid='studio-vocal-tune-panel']"
+    zoom_scale: 1.25
+    callout: "Zero-GPU CPU pitch correction"
+    dock: top-right
+  - id: mix-four-stems
+    title: "Balance the 4-Stem Mixer"
+    narration: "After Demucs splits vocals, drums, bass, and other, mute or solo lanes, adjust faders in real time, and export a ZIP bundle or bounced master."
+    url: "http://127.0.0.1:5173/"
+    actions:
+      - type: scroll
+        selector: "[aria-label='4-stem mixer']"
+        ms: 450
+    focus_selector: "[aria-label='4-stem mixer']"
+    zoom_scale: 1.2
+    callout: "Synchronized Web Audio mixer"
+    dock: bottom-left

@@ -1,0 +1,64 @@
+title: "Create Your First Track in Open Music Studio"
+slug: oms-first-track-create
+presenter:
+  avatar_id: avatar-maya
+  voice_id: voice-warm-guide
+aspect_ratio: "16:9"
+fps: 30
+theme:
+  accent_color: "#c2410c"
+  background_color: "#1c1917"
+  surface_color: "#292524"
+  text_color: "#fafaf9"
+  bubble_style: circle
+intro:
+  enabled: true
+  subtitle: "From idea to live generation queue in two minutes"
+  duration_sec: 2.5
+outro:
+  enabled: true
+  headline: "Your first track is ready to refine"
+  cta: "Open Studio to inspect waveforms and split stems"
+  duration_sec: 2.5
+scenes:
+  - id: open-create-workspace
+    title: "Switch to Create Composer"
+    narration: "Open the Create view from the left navigation rail. Your active workspace keeps drafts, seeds, and generated takes organized together."
+    url: "http://127.0.0.1:5173/"
+    actions:
+      - type: click
+        selector: "button.nav-btn:has-text('Create')"
+        ms: 400
+    focus_selector: "[aria-label='Composer mode']"
+    zoom_scale: 1.15
+    callout: "Start in Simple or Custom mode"
+    dock: bottom-right
+  - id: write-prompt-and-title
+    title: "Name and Describe Your Track"
+    narration: "Give your take a clear title and describe the mood, instrumentation, and tempo. Drafts autosave continuously to the backend workspace."
+    url: "http://127.0.0.1:5173/"
+    actions:
+      - type: fill
+        selector: "#composer-title"
+        value: "Sunset Rooftop Lo-Fi"
+        ms: 350
+      - type: fill
+        selector: "#composer-caption"
+        value: "Warm electric piano chords, dusty boom-bap drums, and soft vinyl crackle at sunset"
+        ms: 450
+    focus_selector: "#composer-caption"
+    zoom_scale: 1.25
+    callout: "Drafts autosave automatically"
+    dock: bottom-right
+  - id: inspect-live-feed
+    title: "Monitor the Live Take Feed"
+    narration: "Queued jobs stream real-time status updates over SSE inside the Live Take Feed, where you can audition, star, or open any finished take in Studio."
+    url: "http://127.0.0.1:5173/"
+    actions:
+      - type: hover
+        selector: "[aria-label='Live take feed']"
+        ms: 500
+    focus_selector: "[aria-label='Live take feed']"
+    zoom_scale: 1.15
+    callout: "SSE updates without refreshing"
+    dock: top-right

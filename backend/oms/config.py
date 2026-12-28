@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     storage_root: Path = Field(default=Path("./storage"))
     oms_static_dir: str | None = Field(default=None)
     wiki_root: Path = Field(default=_DEFAULT_REPO_ROOT / "docs" / "wiki")
+    tutorials_root: Path = Field(default=_DEFAULT_REPO_ROOT / "tutorials" / "rendered")
     database_url: str = Field(default="sqlite+aiosqlite:///./data/oms.db")
 
     # 2. Authentication, Sessions, MFA Encryption & Trusted Proxies

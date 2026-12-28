@@ -10,6 +10,7 @@ import {
   Copy,
   Download,
   FileMusic,
+  Film,
   Layers,
   Library,
   Mic,
@@ -37,7 +38,8 @@ export type StudioActionId =
   | 'batch'
   | 'library'
   | 'seeds'
-  | 'wiki';
+  | 'wiki'
+  | 'tutorials';
 
 export interface StudioActionItem {
   id: StudioActionId;
@@ -162,6 +164,14 @@ export const STUDIO_ACTIONS: readonly StudioActionItem[] = [
     category: 'Studio',
     requiresTrack: false,
   },
+  {
+    id: 'tutorials',
+    slash: '/tutorials',
+    label: 'Video Tutorials',
+    description: 'Open Help & Ops Wiki video tutorials hub',
+    category: 'Studio',
+    requiresTrack: false,
+  },
 ] as const;
 
 const VALID_ACTION_IDS = new Set<StudioActionId>(STUDIO_ACTIONS.map((a) => a.id));
@@ -222,6 +232,8 @@ export function getActionIcon(id: StudioActionId): React.ReactNode {
       return <Mic size={14} />;
     case 'wiki':
       return <BookOpen size={14} />;
+    case 'tutorials':
+      return <Film size={14} />;
   }
 }
 
