@@ -16,6 +16,7 @@ import type {
   JobOut,
   NavView,
   TrackOut,
+  TutorialItemOut,
   UserProfileOut,
   WorkerTelemetry,
   WorkspaceOut,
@@ -34,6 +35,7 @@ import {
   loadPinnedActionIds,
   savePinnedActionIds,
 } from './components/ActionPalette';
+import { TutorialPopupPlayer } from './components/TutorialPopupPlayer';
 import { type AuthStep, AuthView } from './views/AuthView';
 import { CreateView } from './views/CreateView';
 import { StudioView } from './views/StudioView';
@@ -98,6 +100,8 @@ export const App: React.FC = () => {
 
   // Actions palette & pinned shortcuts state
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [activeTutorial, setActiveTutorial] = useState<TutorialItemOut | null>(null);
+  const [tutorialPauseSignal, setTutorialPauseSignal] = useState(0);
   const [pinnedActionIds, setPinnedActionIds] = useState<StudioActionId[]>(() => loadPinnedActionIds());
   const [actionToast, setActionToast] = useState<{ message: string; tone: 'ok' | 'error' } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -154,6 +158,8 @@ export const App: React.FC = () => {
     setCurrentTimeSec(0);
     setDurationSec(0);
     setPaletteOpen(false);
+    setActiveTutorial(null);
+    setTutorialPauseSignal(0);
     setActionToast(null);
   }, []);
 
@@ -330,6 +336,7 @@ export const App: React.FC = () => {
     if (el.getAttribute('src') !== src) {
       el.src = src;
     }
+    setTutorialPauseSignal((n) => n + 1);
     el.play()
       .then(() => setIsPlaying(true))
       .catch(() => setIsPlaying(false));
@@ -344,6 +351,7 @@ export const App: React.FC = () => {
       // Ignore
     }
     if (el.paused) {
+      setTutorialPauseSignal((n) => n + 1);
       el.play()
         .then(() => setIsPlaying(true))
         .catch(() => setIsPlaying(false));
@@ -554,6 +562,7 @@ export const App: React.FC = () => {
           setActiveView('batches');
           return;
         case 'wiki':
+        case 'tutorials':
           setActiveView('wiki');
           return;
         case 'cover':
@@ -787,8 +796,21 @@ export const App: React.FC = () => {
 
         {activeView === 'admin' && user.role === 'admin' && <AdminView />}
 
-        {activeView === 'wiki' && <WikiView />}
+        {activeView === 'wiki' && <WikiView onWatchTutorial={setActiveTutorial} />}
       </AppShell>
+
+      <TutorialPopupPlayer
+        tutorial={activeTutorial}
+        pauseSignal={tutorialPauseSignal}
+        onClose={() => setActiveTutorial(null)}
+        onVideoPlay={() => {
+          const el = audioRef.current;
+          if (el && !el.paused) {
+            el.pause();
+            setIsPlaying(false);
+          }
+        }}
+      />
 
       <ActionPalette
         open={paletteOpen}

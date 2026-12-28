@@ -11,12 +11,14 @@ services:
       APP_PORT: "8000"
       STORAGE_ROOT: "/app/storage"
       WIKI_ROOT: "/app/docs/wiki"
+      TUTORIALS_ROOT: "/app/tutorials"
     # No host port bindings in production (use docker-compose.dev.yml for local loopback dev).
     expose:
       - "8000"
     volumes:
       - ./data:/app/data
       - ./storage:/app/storage
+      - ./tutorials/rendered:/app/tutorials:ro
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=256m

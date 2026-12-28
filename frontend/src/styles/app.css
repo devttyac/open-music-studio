@@ -985,6 +985,181 @@
   padding: 0;
 }
 
+/* ================= VIDEO TUTORIALS & POPUP PLAYER ================= */
+.tutorial-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 14px;
+}
+
+.tutorial-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.tutorial-card-poster {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  display: block;
+  background: var(--sidebar-bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.tutorial-card-body {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+}
+
+.tutorial-card-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg);
+  line-height: 1.35;
+}
+
+.tutorial-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  margin-bottom: 2px;
+}
+
+.tutorial-popup {
+  position: fixed;
+  right: 16px;
+  bottom: calc(var(--player-height) + 16px);
+  width: min(420px, calc(100vw - 32px));
+  background: var(--surface);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+  z-index: 38;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.tutorial-popup.is-minimized {
+  width: min(340px, calc(100vw - 32px));
+}
+
+.tutorial-popup-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.tutorial-popup.is-minimized .tutorial-popup-header {
+  border-bottom: 0;
+}
+
+.tutorial-popup-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+}
+
+.tutorial-popup-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.tutorial-popup-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.tutorial-popup-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px;
+}
+
+.tutorial-popup.is-minimized .tutorial-popup-body {
+  display: none;
+}
+
+.tutorial-popup-video {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 8px;
+  background: #000;
+  display: block;
+}
+
+.tutorial-chapters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 84px;
+  overflow-y: auto;
+}
+
+.tutorial-chapter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--fg);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.tutorial-chapter-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-control);
+}
+
+.tutorial-chapter-btn.is-active {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+@media (max-width: 640px) {
+  .tutorial-popup,
+  .tutorial-popup.is-minimized {
+    left: 12px;
+    right: 12px;
+    width: auto;
+    bottom: calc(var(--player-height) + 64px);
+  }
+}
+
 /* ================= USER MENU POPOVER ================= */
 .user-menu-wrap {
   position: relative;

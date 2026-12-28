@@ -28,6 +28,7 @@ import type {
   StemName,
   TrackDetailOut,
   TrackOut,
+  TutorialsCatalogOut,
   UserProfileOut,
   UserRole,
   VocalTuneRequest,
@@ -738,7 +739,38 @@ export const api = {
       return apiRequest<WikiPageDetail>(`/api/wiki/${encodeURIComponent(slug)}`);
     },
   },
+
+  // -------------------------------------------------------------------------
+  // Video Tutorials
+  // -------------------------------------------------------------------------
+
+  tutorials: {
+    list(): Promise<TutorialsCatalogOut> {
+      return apiRequest<TutorialsCatalogOut>('/api/tutorials');
+    },
+    videoUrl(slug: string): string {
+      return `/api/tutorials/${encodeURIComponent(slug)}/video`;
+    },
+    captionsUrl(slug: string): string {
+      return `/api/tutorials/${encodeURIComponent(slug)}/captions.vtt`;
+    },
+    posterUrl(slug: string): string {
+      return `/api/tutorials/${encodeURIComponent(slug)}/poster`;
+    },
+  },
 };
+
+const _TUTORIAL_UNSAFE_CHARS_RE =
+  /[\u0000-\u001F\u007F-\u009F\u0085\u200B-\u200F\u2028-\u202E\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}\p{Cf}]/gu;
+
+export function safeExactTutorialUrl(raw: unknown, expected: string): string {
+  return typeof raw === 'string' && raw === expected ? raw : expected;
+}
+
+export function sanitizeTutorialDisplayText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(_TUTORIAL_UNSAFE_CHARS_RE, '').trim();
+}
 
 // ---------------------------------------------------------------------------
 // SSE Subscriber (/api/events) with automatic reconnect backoff

@@ -519,3 +519,37 @@ export interface WikiPageDetail {
   html: string;
   headings: Array<{ level: number; text: string; id: string }>;
 }
+
+export interface TutorialChapterOut {
+  scene_id?: string | null;
+  title: string;
+  start_sec: number;
+  end_sec: number;
+}
+
+export interface TutorialPresenterOut {
+  avatar_id: string;
+  voice_id: string;
+}
+
+export interface TutorialItemOut {
+  slug: string;
+  title: string;
+  duration_sec: number;
+  width: number;
+  height: number;
+  fps: number;
+  chapters: TutorialChapterOut[];
+  synthetic_media_disclosure: boolean;
+  subject_types: Array<'self' | 'licensed' | 'synthetic'>;
+  default_presenter: TutorialPresenterOut;
+  video_url: string;
+  vtt_url: string | null;
+  poster_url: string | null;
+}
+
+export interface TutorialsCatalogOut {
+  available: boolean;
+  generated_at: string | null;
+  tutorials: TutorialItemOut[];
+}

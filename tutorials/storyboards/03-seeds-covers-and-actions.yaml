@@ -1,0 +1,65 @@
+title: "Audio Seeds, Covers, and Slash Actions"
+slug: oms-seeds-covers-actions
+presenter:
+  avatar_id: avatar-maya
+  voice_id: voice-warm-guide
+aspect_ratio: "16:9"
+fps: 30
+theme:
+  accent_color: "#c2410c"
+  background_color: "#1c1917"
+  surface_color: "#292524"
+  text_color: "#fafaf9"
+  bubble_style: circle
+intro:
+  enabled: true
+  subtitle: "Upload audio seeds, guide covers, and launch commands fast"
+  duration_sec: 2.5
+outro:
+  enabled: true
+  headline: "Speed up every session with keyboard commands"
+  cta: "Press / or Cmd+K anywhere inside Open Music Studio"
+  duration_sec: 2.5
+scenes:
+  - id: open-seeds-voices
+    title: "Manage Audio Seeds and Mic Captures"
+    narration: "Open Seeds and Voices to upload clean audio references or record straight from your microphone. Uploads are stripped of metadata and normalized to 48 kHz WAV."
+    url: "http://127.0.0.1:5173/"
+    actions:
+      - type: click
+        selector: "button.nav-btn:has-text('Seeds & Voices')"
+        ms: 450
+    focus_selector: "[data-testid='voice-consent-notice']"
+    zoom_scale: 1.15
+    callout: "Metadata stripped on upload"
+    dock: bottom-right
+  - id: review-mic-recorder
+    title: "Capture Live Vocal Ideas"
+    narration: "Pick your microphone input device, check the live level meter, and save a clean reference take directly to use as a cover seed."
+    url: "http://127.0.0.1:5173/"
+    actions:
+      - type: hover
+        selector: "[aria-label='Microphone recorder']"
+        ms: 400
+    focus_selector: "[aria-label='Microphone recorder']"
+    zoom_scale: 1.2
+    callout: "Use any seed for Cover jobs"
+    dock: top-right
+  - id: open-actions-palette
+    title: "Run Slash Commands Anywhere"
+    narration: "Handing over to Liam for a quick power-user tip: click Actions or press slash to filter reverse audio, MIDI export, vocal tune, or video tutorials."
+    url: "http://127.0.0.1:5173/"
+    presenter:
+      avatar_id: avatar-liam
+      voice_id: voice-crisp-analyst
+    actions:
+      - type: click
+        selector: "[data-testid='actions-palette-btn']"
+        ms: 400
+      - type: press
+        value: "Escape"
+        ms: 300
+    focus_selector: "[data-testid='actions-palette-btn']"
+    zoom_scale: 1.25
+    callout: "Try /tutorials or /midi"
+    dock: bottom-left

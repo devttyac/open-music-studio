@@ -32,6 +32,7 @@ from oms.routers import (
     seeds as seeds_router,
     stats as stats_router,
     tracks as tracks_router,
+    tutorials as tutorials_router,
     wiki as wiki_router,
     worker as worker_router,
     workspaces as workspaces_router,
@@ -194,6 +195,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(stats_router.router)
     app.include_router(admin_router.router)
     app.include_router(wiki_router.router)
+    app.include_router(tutorials_router.router)
 
     if cfg.oms_static_dir:
         static_root = Path(cfg.oms_static_dir).resolve()
