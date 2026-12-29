@@ -50,6 +50,7 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     mfa_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     mfa_enrolled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    must_change_password: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     failed_login_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
@@ -71,6 +72,8 @@ class UserMFA(Base):
         String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
     )
     totp_secret_enc: Mapped[str] = mapped_column(Text, nullable=False)
+    pending_totp_secret_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pending_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_used_step: Mapped[int | None] = mapped_column(Integer, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(

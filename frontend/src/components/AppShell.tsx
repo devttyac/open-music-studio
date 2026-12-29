@@ -9,9 +9,13 @@ import React, { useState } from 'react';
 import {
   Activity,
   BookOpen,
+  Check,
   Command,
+  Copy,
+  Download,
   FolderPlus,
   Headphones,
+  KeyRound,
   Layers,
   Library,
   LogOut,
@@ -22,6 +26,7 @@ import {
   Play,
   Power,
   Shield,
+  ShieldCheck,
   SkipBack,
   SkipForward,
   Sliders,
@@ -32,9 +37,17 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import type { NavView, TrackOut, UserProfileOut, WorkerTelemetry, WorkspaceOut } from '../types/api';
+import type {
+  MFASetupResponse,
+  NavView,
+  TrackOut,
+  UserProfileOut,
+  WorkerTelemetry,
+  WorkspaceOut,
+} from '../types/api';
 import type { ResolvedTheme, ThemePreference } from '../utils/theme';
 import { formatTimecode } from '../utils/format';
+import { OfflineQrCode } from '../utils/qr';
 import { BrandMark } from './BrandMark';
 import { Slider } from './Slider';
 import { AudioDeviceMenu } from './AudioDeviceMenu';
@@ -57,6 +70,9 @@ export interface AppShellProps {
   resolvedTheme: ResolvedTheme;
   onChangeTheme: (pref: ThemePreference) => void;
   onLogout: () => Promise<void>;
+  onChangePassword?: (currentPassword: string, newPassword: string, totpCode: string) => Promise<void>;
+  onStartMfaRotate?: (password: string, totpCode: string) => Promise<MFASetupResponse>;
+  onConfirmMfaRotate?: (newTotpCode: string) => Promise<string[]>;
   onRegenerateRecoveryCodes: (password: string, totpCode: string) => Promise<string[]>;
   // Sticky bottom player state
   currentTrack: TrackOut | null;
@@ -94,6 +110,9 @@ export const AppShell: React.FC<AppShellProps> = ({
   resolvedTheme,
   onChangeTheme,
   onLogout,
+  onChangePassword,
+  onStartMfaRotate,
+  onConfirmMfaRotate,
   onRegenerateRecoveryCodes,
   currentTrack,
   isPlaying,
@@ -128,6 +147,31 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [regenCodes, setRegenCodes] = useState<string[] | null>(null);
   const [regenError, setRegenError] = useState<string | null>(null);
   const [regenBusy, setRegenBusy] = useState(false);
+
+  // Change password modal state
+  const [pwOpen, setPwOpen] = useState(false);
+  const [pwCurrent, setPwCurrent] = useState('');
+  const [pwNew, setPwNew] = useState('');
+  const [pwConfirm, setPwConfirm] = useState('');
+  const [pwTotp, setPwTotp] = useState('');
+  const [pwError, setPwError] = useState<string | null>(null);
+  const [pwSuccess, setPwSuccess] = useState<string | null>(null);
+  const [pwBusy, setPwBusy] = useState(false);
+
+  // Change authenticator (MFA rotation) 3-step modal state
+  const [mfaRotateOpen, setMfaRotateOpen] = useState(false);
+  const [mfaRotateStep, setMfaRotateStep] = useState<1 | 2 | 3>(1);
+  const [mfaRotatePassword, setMfaRotatePassword] = useState('');
+  const [mfaRotateCurrentTotp, setMfaRotateCurrentTotp] = useState('');
+  const [mfaRotateSetup, setMfaRotateSetup] = useState<MFASetupResponse | null>(null);
+  const [mfaRotateNewTotp, setMfaRotateNewTotp] = useState('');
+  const [mfaRotateRecoveryCodes, setMfaRotateRecoveryCodes] = useState<string[]>([]);
+  const [mfaRotateAck, setMfaRotateAck] = useState(false);
+  const [mfaRotateCopied, setMfaRotateCopied] = useState(false);
+  const [mfaRotateCopyError, setMfaRotateCopyError] = useState<string | null>(null);
+  const [mfaRotateError, setMfaRotateError] = useState<string | null>(null);
+  const [mfaRotateBusy, setMfaRotateBusy] = useState(false);
+  const [mfaRotateCancelledNote, setMfaRotateCancelledNote] = useState<string | null>(null);
 
   const navItems: Array<{ id: NavView; label: string; icon: React.ReactNode; adminOnly?: boolean }> = [
     { id: 'create', label: 'Create', icon: <Sparkles size={16} /> },
@@ -206,6 +250,14 @@ export const AppShell: React.FC<AppShellProps> = ({
     }
   };
 
+  const resetRegenModal = () => {
+    setRegenPassword('');
+    setRegenTotp('');
+    setRegenCodes(null);
+    setRegenError(null);
+    setRegenBusy(false);
+  };
+
   const handleRegenSubmit = async () => {
     setRegenError(null);
     setRegenBusy(true);
@@ -219,6 +271,168 @@ export const AppShell: React.FC<AppShellProps> = ({
     } finally {
       setRegenBusy(false);
     }
+  };
+
+  const resetChangePasswordModal = () => {
+    setPwCurrent('');
+    setPwNew('');
+    setPwConfirm('');
+    setPwTotp('');
+    setPwError(null);
+    setPwSuccess(null);
+  };
+
+  const handleChangePasswordSubmit = async () => {
+    if (pwSuccess) {
+      setPwOpen(false);
+      resetChangePasswordModal();
+      return;
+    }
+    setPwError(null);
+    setPwSuccess(null);
+    if (!pwCurrent) {
+      setPwError('Current password is required.');
+      return;
+    }
+    if (pwNew.length < 12) {
+      setPwError('New password must be at least 12 characters.');
+      return;
+    }
+    if (pwNew !== pwConfirm) {
+      setPwError('New passwords do not match.');
+      return;
+    }
+    if (!pwTotp.trim()) {
+      setPwError('Current 6-digit authenticator code is required.');
+      return;
+    }
+    if (!onChangePassword) {
+      setPwError('Password change is unavailable right now.');
+      return;
+    }
+    setPwBusy(true);
+    try {
+      await onChangePassword(pwCurrent, pwNew, pwTotp.trim());
+      setPwCurrent('');
+      setPwNew('');
+      setPwConfirm('');
+      setPwTotp('');
+      setPwSuccess('Password updated successfully.');
+    } catch (err) {
+      setPwError(err instanceof Error ? err.message : 'Unable to change password');
+    } finally {
+      setPwBusy(false);
+    }
+  };
+
+  const resetMfaRotateModal = () => {
+    setMfaRotateStep(1);
+    setMfaRotatePassword('');
+    setMfaRotateCurrentTotp('');
+    setMfaRotateSetup(null);
+    setMfaRotateNewTotp('');
+    setMfaRotateRecoveryCodes([]);
+    setMfaRotateAck(false);
+    setMfaRotateCopied(false);
+    setMfaRotateCopyError(null);
+    setMfaRotateError(null);
+  };
+
+  const handleCloseMfaRotate = () => {
+    if (mfaRotateStep === 2) {
+      setMfaRotateCancelledNote(
+        'Authenticator change cancelled. Your existing MFA remains active and unchanged.',
+      );
+    }
+    setMfaRotateOpen(false);
+    resetMfaRotateModal();
+  };
+
+  const handleMfaRotateConfirm = async () => {
+    setMfaRotateError(null);
+    if (mfaRotateStep === 1) {
+      if (!mfaRotatePassword || !mfaRotateCurrentTotp.trim()) {
+        setMfaRotateError('Enter your current password and 6-digit authenticator code.');
+        return;
+      }
+      if (!onStartMfaRotate) {
+        setMfaRotateError('Authenticator rotation is unavailable right now.');
+        return;
+      }
+      setMfaRotateBusy(true);
+      try {
+        const setup = await onStartMfaRotate(mfaRotatePassword, mfaRotateCurrentTotp.trim());
+        setMfaRotatePassword('');
+        setMfaRotateCurrentTotp('');
+        setMfaRotateSetup(setup);
+        setMfaRotateStep(2);
+      } catch (err) {
+        setMfaRotateError(err instanceof Error ? err.message : 'Unable to start authenticator rotation');
+      } finally {
+        setMfaRotateBusy(false);
+      }
+      return;
+    }
+
+    if (mfaRotateStep === 2) {
+      if (!mfaRotateNewTotp.trim()) {
+        setMfaRotateError('Enter the 6-digit verification code from your new authenticator.');
+        return;
+      }
+      if (!onConfirmMfaRotate) {
+        setMfaRotateError('Authenticator rotation is unavailable right now.');
+        return;
+      }
+      setMfaRotateBusy(true);
+      try {
+        const codes = await onConfirmMfaRotate(mfaRotateNewTotp.trim());
+        setMfaRotateNewTotp('');
+        setMfaRotateRecoveryCodes(codes);
+        setMfaRotateAck(false);
+        setMfaRotateCancelledNote(null);
+        setMfaRotateStep(3);
+      } catch (err) {
+        setMfaRotateError(err instanceof Error ? err.message : 'Invalid verification code from new authenticator');
+      } finally {
+        setMfaRotateBusy(false);
+      }
+      return;
+    }
+
+    setMfaRotateOpen(false);
+    resetMfaRotateModal();
+  };
+
+  const handleCopyMfaRotateCodes = async () => {
+    setMfaRotateCopyError(null);
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+        throw new Error('Clipboard API unavailable');
+      }
+      await navigator.clipboard.writeText(mfaRotateRecoveryCodes.join('\n'));
+      setMfaRotateCopied(true);
+      window.setTimeout(() => setMfaRotateCopied(false), 2000);
+    } catch {
+      setMfaRotateCopied(false);
+      setMfaRotateCopyError(
+        'Clipboard access is unavailable. Please select and copy the recovery codes manually.',
+      );
+    }
+  };
+
+  const handleDownloadMfaRotateCodes = () => {
+    const blob = new Blob(
+      [
+        `Open Music Studio — Single-Use MFA Recovery Codes\nAccount: ${user.email}\n\n${mfaRotateRecoveryCodes.join('\n')}\n`,
+      ],
+      { type: 'text/plain;charset=utf-8' },
+    );
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'open-music-studio-recovery-codes.txt';
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
   };
 
   return (
@@ -448,8 +662,34 @@ export const AppShell: React.FC<AppShellProps> = ({
                     style={{ justifyContent: 'flex-start' }}
                     onClick={() => {
                       setUserMenuOpen(false);
-                      setRegenCodes(null);
-                      setRegenError(null);
+                      resetChangePasswordModal();
+                      setPwOpen(true);
+                    }}
+                  >
+                    <KeyRound size={14} />
+                    <span>Change Password</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    style={{ justifyContent: 'flex-start' }}
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      resetMfaRotateModal();
+                      setMfaRotateCancelledNote(null);
+                      setMfaRotateOpen(true);
+                    }}
+                  >
+                    <ShieldCheck size={14} />
+                    <span>Change Authenticator (MFA)</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    style={{ justifyContent: 'flex-start' }}
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      resetRegenModal();
                       setRegenOpen(true);
                     }}
                   >
@@ -475,6 +715,30 @@ export const AppShell: React.FC<AppShellProps> = ({
         </header>
 
         <main className="main-stage">
+          {mfaRotateCancelledNote && (
+            <div
+              className="banner banner-warn"
+              role="status"
+              data-testid="mfa-rotate-cancelled-banner"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                marginBottom: 14,
+              }}
+            >
+              <span>{mfaRotateCancelledNote}</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                aria-label="Dismiss authenticator notice"
+                onClick={() => setMfaRotateCancelledNote(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
           {workerStatus === 'waking' && (
             <div
               role="status"
@@ -697,11 +961,15 @@ export const AppShell: React.FC<AppShellProps> = ({
         onConfirm={() => {
           if (regenCodes) {
             setRegenOpen(false);
+            resetRegenModal();
           } else {
             void handleRegenSubmit();
           }
         }}
-        onClose={() => setRegenOpen(false)}
+        onClose={() => {
+          setRegenOpen(false);
+          resetRegenModal();
+        }}
       >
         {regenCodes ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -743,6 +1011,233 @@ export const AppShell: React.FC<AppShellProps> = ({
             </label>
           </div>
         )}
+      </ConfirmDialog>
+
+      {/* NATIVE <dialog> FOR CHANGE PASSWORD */}
+      <ConfirmDialog
+        open={pwOpen}
+        title="Change Password"
+        confirmLabel={pwSuccess ? 'Done' : 'Update Password'}
+        cancelLabel="Close"
+        confirmTone="primary"
+        busy={pwBusy}
+        onConfirm={handleChangePasswordSubmit}
+        onClose={() => {
+          setPwOpen(false);
+          resetChangePasswordModal();
+        }}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {pwSuccess ? (
+            <div className="banner banner-ok" role="status">
+              {pwSuccess}
+            </div>
+          ) : (
+            <>
+              <p style={{ margin: 0, fontSize: 13, color: 'var(--fg-muted)' }}>
+                Confirm your current password and authenticator code to set a new password.
+              </p>
+              {pwError && (
+                <div className="banner banner-error" role="alert">
+                  {pwError}
+                </div>
+              )}
+              <label className="field">
+                <span className="field-label">Current Password</span>
+                <input
+                  type="password"
+                  className="input"
+                  autoComplete="current-password"
+                  value={pwCurrent}
+                  onChange={(e) => setPwCurrent(e.target.value)}
+                />
+              </label>
+              <div className="field">
+                <label className="field">
+                  <span className="field-label">New Password</span>
+                  <input
+                    type="password"
+                    className="input"
+                    autoComplete="new-password"
+                    minLength={12}
+                    value={pwNew}
+                    onChange={(e) => setPwNew(e.target.value)}
+                  />
+                </label>
+                <span style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>
+                  Minimum 12 characters with uppercase, lowercase, and a digit.
+                </span>
+              </div>
+              <label className="field">
+                <span className="field-label">Confirm New Password</span>
+                <input
+                  type="password"
+                  className="input"
+                  autoComplete="new-password"
+                  minLength={12}
+                  value={pwConfirm}
+                  onChange={(e) => setPwConfirm(e.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span className="field-label">6-Digit Authenticator Code</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  className="input mono"
+                  placeholder="000000"
+                  value={pwTotp}
+                  onChange={(e) => setPwTotp(e.target.value)}
+                />
+              </label>
+            </>
+          )}
+        </div>
+      </ConfirmDialog>
+
+      {/* NATIVE <dialog> FOR 3-STEP CHANGE AUTHENTICATOR (MFA) */}
+      <ConfirmDialog
+        open={mfaRotateOpen}
+        title={
+          mfaRotateStep === 1
+            ? 'Change Authenticator (MFA) — Step 1 of 3'
+            : mfaRotateStep === 2
+              ? 'Change Authenticator (MFA) — Step 2 of 3'
+              : 'Change Authenticator (MFA) — Step 3 of 3'
+        }
+        confirmLabel={
+          mfaRotateStep === 1
+            ? 'Continue'
+            : mfaRotateStep === 2
+              ? 'Verify & Replace MFA'
+              : 'Done'
+        }
+        cancelLabel={mfaRotateStep === 3 ? 'Close' : 'Cancel'}
+        confirmTone="primary"
+        confirmDisabled={mfaRotateStep === 3 && !mfaRotateAck}
+        busy={mfaRotateBusy}
+        onConfirm={handleMfaRotateConfirm}
+        onClose={handleCloseMfaRotate}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {mfaRotateError && (
+            <div className="banner banner-error" role="alert">
+              {mfaRotateError}
+            </div>
+          )}
+
+          {mfaRotateStep === 1 && (
+            <>
+              <p style={{ margin: 0, fontSize: 13, color: 'var(--fg-muted)' }}>
+                Verify your current password and active 6-digit authenticator code to generate a replacement secret.
+              </p>
+              <label className="field">
+                <span className="field-label">Current Password</span>
+                <input
+                  type="password"
+                  className="input"
+                  autoComplete="current-password"
+                  value={mfaRotatePassword}
+                  onChange={(e) => setMfaRotatePassword(e.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span className="field-label">Current 6-Digit Authenticator Code</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  className="input mono"
+                  placeholder="000000"
+                  value={mfaRotateCurrentTotp}
+                  onChange={(e) => setMfaRotateCurrentTotp(e.target.value)}
+                />
+              </label>
+            </>
+          )}
+
+          {mfaRotateStep === 2 && mfaRotateSetup && (
+            <>
+              <p style={{ margin: 0, fontSize: 13, color: 'var(--fg-muted)' }}>
+                Scan this new offline QR code or enter the Base32 secret manually, then verify with a 6-digit code from your new authenticator. Cancelling before verification leaves your existing MFA intact.
+              </p>
+              <div className="qr-box">
+                <OfflineQrCode value={mfaRotateSetup.otpauth_uri} size={184} />
+              </div>
+              <div className="field">
+                <span className="field-label">New Manual Base32 Secret</span>
+                <div
+                  className="recovery-code"
+                  data-testid="mfa-rotate-manual-secret"
+                  style={{ textAlign: 'left', wordBreak: 'break-all', padding: '9px 11px' }}
+                >
+                  {mfaRotateSetup.secret_manual}
+                </div>
+              </div>
+              <label className="field">
+                <span className="field-label">New 6-Digit Verification Code</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  className="input mono"
+                  placeholder="123456"
+                  value={mfaRotateNewTotp}
+                  onChange={(e) => setMfaRotateNewTotp(e.target.value)}
+                />
+              </label>
+            </>
+          )}
+
+          {mfaRotateStep === 3 && (
+            <>
+              <p style={{ margin: 0, fontSize: 13 }}>
+                Your authenticator has been updated. Save these 10 fresh single-use recovery codes now — previous codes have been invalidated.
+              </p>
+              {mfaRotateCopyError && (
+                <div className="banner banner-warn" role="alert">
+                  {mfaRotateCopyError}
+                </div>
+              )}
+              <div className="recovery-grid" data-testid="mfa-rotate-recovery-codes">
+                {mfaRotateRecoveryCodes.map((code) => (
+                  <div key={code} className="recovery-code">
+                    {code}
+                  </div>
+                ))}
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ flex: 1 }}
+                  onClick={() => void handleCopyMfaRotateCodes()}
+                >
+                  {mfaRotateCopied ? <Check size={14} /> : <Copy size={14} />}
+                  <span>{mfaRotateCopied ? 'Copied' : 'Copy All'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ flex: 1 }}
+                  onClick={handleDownloadMfaRotateCodes}
+                >
+                  <Download size={14} />
+                  <span>Download .txt</span>
+                </button>
+              </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={mfaRotateAck}
+                  onChange={(e) => setMfaRotateAck(e.target.checked)}
+                />
+                <span>I have safely stored these 10 recovery codes.</span>
+              </label>
+            </>
+          )}
+        </div>
       </ConfirmDialog>
     </div>
   );

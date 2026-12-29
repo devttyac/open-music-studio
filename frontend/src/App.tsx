@@ -141,6 +141,7 @@ export const App: React.FC = () => {
       toastTimerRef.current = null;
     }
     setUser(null);
+    setActiveView('create');
     setAuthStep('login');
     setAuthEmail('');
     setWorkspaces([]);
@@ -179,21 +180,57 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  const showActionToast = useCallback((message: string, tone: 'ok' | 'error' = 'ok') => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setActionToast({ message, tone });
+    toastTimerRef.current = window.setTimeout(() => {
+      setActionToast(null);
+      toastTimerRef.current = null;
+    }, 5000);
+  }, []);
+
   // Fetch workspaces & studio data once MFA-verified
   const refreshWorkspaceData = useCallback(
     async (wsId?: string) => {
       const targetWs = wsId || activeWorkspaceId;
       if (!targetWs) return;
-      const [trackList, jobList, seedList, statsRes] = await Promise.all([
-        api.tracks.list({ workspace_id: targetWs, limit: 100 }).catch(() => [] as TrackOut[]),
-        api.jobs.list({ workspace_id: targetWs, limit: 50 }).catch(() => [] as JobOut[]),
-        api.seeds.list().catch(() => [] as AudioSeedOut[]),
-        api.stats.me().catch(() => null),
+      const [tracksRes, jobsRes, seedsRes, statsSettled] = await Promise.allSettled([
+        api.tracks.list({ workspace_id: targetWs, limit: 100 }),
+        api.jobs.list({ workspace_id: targetWs, limit: 50 }),
+        api.seeds.list(),
+        api.stats.me(),
       ]);
-      setTracks(trackList);
-      setJobs(jobList);
-      setSeeds(seedList);
-      if (statsRes) {
+
+      const failedSections: string[] = [];
+
+      if (tracksRes.status === 'fulfilled') {
+        const trackList = tracksRes.value;
+        setTracks(trackList);
+        setCurrentTrack((prev) => {
+          if (!prev) return prev;
+          const fresh = trackList.find((t) => t.id === prev.id);
+          return fresh || prev;
+        });
+      } else {
+        failedSections.push('tracks');
+      }
+
+      if (jobsRes.status === 'fulfilled') {
+        setJobs(jobsRes.value);
+      } else {
+        failedSections.push('jobs');
+      }
+
+      if (seedsRes.status === 'fulfilled') {
+        setSeeds(seedsRes.value);
+      } else {
+        failedSections.push('seeds');
+      }
+
+      if (statsSettled.status === 'fulfilled') {
+        const statsRes = statsSettled.value;
         const primaryWorker =
           statsRes.workers.find((w) => w.status !== 'offline') || statsRes.workers[0] || null;
         if (primaryWorker && primaryWorker.status !== 'offline') {
@@ -203,14 +240,18 @@ export const App: React.FC = () => {
             prev?.status === 'waking' || prev?.status === 'wake_failed' ? prev : primaryWorker,
           );
         }
+      } else {
+        failedSections.push('stats');
       }
-      setCurrentTrack((prev) => {
-        if (!prev) return prev;
-        const fresh = trackList.find((t) => t.id === prev.id);
-        return fresh || prev;
-      });
+
+      if (failedSections.length > 0) {
+        showActionToast(
+          `Failed to refresh workspace data (${failedSections.join(', ')}). Showing last loaded state.`,
+          'error',
+        );
+      }
     },
-    [activeWorkspaceId],
+    [activeWorkspaceId, showActionToast],
   );
 
   const bootstrapSession = useCallback(async () => {
@@ -227,6 +268,14 @@ export const App: React.FC = () => {
         setUser(null);
         setAuthStep('mfa_verify');
         return;
+      }
+      if (me.must_change_password) {
+        setUser(null);
+        setAuthStep('force_password_change');
+        return;
+      }
+      if (me.role !== 'admin') {
+        setActiveView((prev) => (prev === 'admin' ? 'create' : prev));
       }
       setUser(me);
       const wsList = await api.workspaces.list();
@@ -462,17 +511,6 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const showActionToast = useCallback((message: string, tone: 'ok' | 'error' = 'ok') => {
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    setActionToast({ message, tone });
-    toastTimerRef.current = window.setTimeout(() => {
-      setActionToast(null);
-      toastTimerRef.current = null;
-    }, 5000);
-  }, []);
-
   const handleShutdownGpu = useCallback(async () => {
     if (user?.role !== 'admin') {
       showActionToast('Only administrators can shut down the GPU worker.', 'error');
@@ -697,6 +735,16 @@ export const App: React.FC = () => {
         resolvedTheme={resolvedTheme}
         onChangeTheme={handleChangeTheme}
         onLogout={handleLogout}
+        onChangePassword={async (currentPassword, newPassword, totpCode) => {
+          await api.auth.changePassword(currentPassword, newPassword, totpCode);
+        }}
+        onStartMfaRotate={async (password, totpCode) => {
+          return api.auth.startMfaRotate(password, totpCode);
+        }}
+        onConfirmMfaRotate={async (newTotpCode) => {
+          const res = await api.auth.confirmMfaRotate(newTotpCode);
+          return res.recovery_codes || [];
+        }}
         onRegenerateRecoveryCodes={async (pw, totp) => {
           const res = await api.auth.regenerateRecoveryCodes(pw, totp);
           return res.recovery_codes;
@@ -794,7 +842,9 @@ export const App: React.FC = () => {
 
         {activeView === 'stats' && <StatsView user={user} />}
 
-        {activeView === 'admin' && user.role === 'admin' && <AdminView />}
+        {activeView === 'admin' && user.role === 'admin' && (
+          <AdminView currentUserId={user.id} />
+        )}
 
         {activeView === 'wiki' && <WikiView onWatchTutorial={setActiveTutorial} />}
       </AppShell>

@@ -2,10 +2,36 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+_EMAIL_LOCAL_DOMAIN_RE = re.compile(
+    r"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$"
+)
+_EMAIL_FORBIDDEN_LEADING = ("=", "+", "-", "@")
+
+
+def _normalize_and_validate_email(value: str) -> str:
+    cleaned = value.strip().lower()
+    if not cleaned or len(cleaned) > 255:
+        raise ValueError("Invalid email address")
+    if cleaned.startswith(_EMAIL_FORBIDDEN_LEADING):
+        raise ValueError("Invalid email address")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError("Invalid email address")
+    if ".." in cleaned or "<" in cleaned or ">" in cleaned:
+        raise ValueError("Invalid email address")
+    if not _EMAIL_LOCAL_DOMAIN_RE.fullmatch(cleaned):
+        raise ValueError("Invalid email address")
+    local, domain = cleaned.split("@", 1)
+    if not local or len(local) > 64 or local.startswith(".") or local.endswith("."):
+        raise ValueError("Invalid email address")
+    if any(not label or label.startswith("-") or label.endswith("-") for label in domain.split(".")):
+        raise ValueError("Invalid email address")
+    return cleaned
 
 # ---------------------------------------------------------------------------
 # Auth & MFA
@@ -19,10 +45,7 @@ class LoginRequest(BaseModel):
     @field_validator("email")
     @classmethod
     def _normalize_email(cls, value: str) -> str:
-        cleaned = value.strip().lower()
-        if "@" not in cleaned or "." not in cleaned.split("@", 1)[-1]:
-            raise ValueError("Invalid email address")
-        return cleaned
+        return _normalize_and_validate_email(value)
 
 
 class LoginResponse(BaseModel):
@@ -32,7 +55,28 @@ class LoginResponse(BaseModel):
     role: str
     mfa_enrolled: bool
     mfa_verified: bool
+    must_change_password: bool = False
     csrf_token: str
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=12, max_length=256)
+    totp_code: str | None = Field(default=None, min_length=6, max_length=10)
+
+
+class PasswordChangeResponse(BaseModel):
+    password_changed: bool
+    csrf_token: str
+
+
+class MFARotateStartRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=256)
+    totp_code: str = Field(min_length=6, max_length=10)
+
+
+class MFARotateConfirmRequest(BaseModel):
+    new_totp_code: str = Field(min_length=6, max_length=10)
 
 
 class MFASetupResponse(BaseModel):
@@ -97,6 +141,7 @@ class UserProfileOut(BaseModel):
     is_active: bool
     mfa_enabled: bool
     mfa_verified: bool
+    must_change_password: bool = False
     csrf_token: str | None = None
     quota: QuotaOut
 
@@ -569,16 +614,35 @@ class WorkerFailRequest(BaseModel):
 class AdminUserCreate(BaseModel):
     email: str = Field(min_length=3, max_length=255)
     display_name: str = Field(min_length=1, max_length=120)
-    password: str = Field(min_length=12, max_length=256)
+    password: str | None = Field(default=None, min_length=12, max_length=256)
+    generate_temp_password: bool = False
     role: Literal["admin", "user"] = "user"
 
     @field_validator("email")
     @classmethod
     def _normalize_email(cls, value: str) -> str:
-        cleaned = value.strip().lower()
-        if "@" not in cleaned or "." not in cleaned.split("@", 1)[-1]:
-            raise ValueError("Invalid email address")
-        return cleaned
+        return _normalize_and_validate_email(value)
+
+    @model_validator(mode="after")
+    def _check_password_source(self) -> "AdminUserCreate":
+        if not self.password and not self.generate_temp_password:
+            raise ValueError("Either 'password' or 'generate_temp_password=True' must be provided")
+        if self.password is not None and self.generate_temp_password:
+            raise ValueError("Provide either 'password' or 'generate_temp_password=True', not both")
+        return self
+
+
+class AdminPasswordResetRequest(BaseModel):
+    password: str | None = Field(default=None, min_length=12, max_length=256)
+    generate_temp_password: bool = False
+
+    @model_validator(mode="after")
+    def _check_password_source(self) -> "AdminPasswordResetRequest":
+        if not self.password and not self.generate_temp_password:
+            raise ValueError("Either 'password' or 'generate_temp_password=True' must be provided")
+        if self.password is not None and self.generate_temp_password:
+            raise ValueError("Provide either 'password' or 'generate_temp_password=True', not both")
+        return self
 
 
 class AdminUserUpdate(BaseModel):

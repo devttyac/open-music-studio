@@ -15,7 +15,12 @@ import { OfflineQrCode } from '../utils/qr';
 import { BrandMark } from '../components/BrandMark';
 import type { ResolvedTheme, ThemePreference } from '../utils/theme';
 
-export type AuthStep = 'login' | 'mfa_enroll' | 'mfa_recovery_codes' | 'mfa_verify';
+export type AuthStep =
+  | 'login'
+  | 'mfa_enroll'
+  | 'mfa_recovery_codes'
+  | 'mfa_verify'
+  | 'force_password_change';
 
 export interface AuthViewProps {
   initialStep: AuthStep;
@@ -51,9 +56,32 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const [verifyCode, setVerifyCode] = useState('');
   const [recoveryInput, setRecoveryInput] = useState('');
 
+  // Forced password change state
+  const [currentTempPassword, setCurrentTempPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+
   useEffect(() => {
     setStep(initialStep);
   }, [initialStep]);
+
+  useEffect(() => {
+    if (step !== 'mfa_enroll') {
+      setMfaSetup(null);
+      setEnrollCode('');
+    }
+    if (step !== 'mfa_recovery_codes') {
+      setRecoveryCodes([]);
+      setAckSaved(false);
+      setCopied(false);
+    }
+  }, [step]);
+
+  useEffect(() => {
+    if (accountEmail) {
+      setEmail(accountEmail);
+    }
+  }, [accountEmail]);
 
   useEffect(() => {
     if (step === 'mfa_enroll' && !mfaSetup) {
@@ -85,7 +113,9 @@ export const AuthView: React.FC<AuthViewProps> = ({
     try {
       const res = await api.auth.login(email.trim(), password);
       setPassword('');
-      if (res.mfa_verified) {
+      if (res.mfa_verified && res.must_change_password) {
+        setStep('force_password_change');
+      } else if (res.mfa_verified) {
         await onAuthenticated();
       } else if (!res.mfa_enrolled) {
         setMfaSetup(null);
@@ -141,13 +171,68 @@ export const AuthView: React.FC<AuthViewProps> = ({
     }
   };
 
-  const handleCopyCodes = async () => {
+  const handleForcePasswordChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    if (newPassword.length < 12) {
+      setError('New password must be at least 12 characters.');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setError('New passwords do not match.');
+      return;
+    }
+    setBusy(true);
     try {
+      await api.auth.changePassword(currentTempPassword, newPassword);
+      setCurrentTempPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      await onAuthenticated();
+    } catch (err) {
+      setError(extractErrorMessage(err, 'Failed to change password'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleForcePasswordSignOut = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.auth.logout();
+    } catch {
+      // Proceed to clear local auth view state even if server session is already gone
+    } finally {
+      setCurrentTempPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setEmail('');
+      setPassword('');
+      setMfaSetup(null);
+      setRecoveryCodes([]);
+      setAckSaved(false);
+      setStep('login');
+      setBusy(false);
+    }
+  };
+
+  const handleCopyCodes = async () => {
+    setNotice(null);
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+        throw new Error('Clipboard API unavailable');
+      }
       await navigator.clipboard.writeText(recoveryCodes.join('\n'));
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
-      // Clipboard may be unavailable in headless contexts
+      setCopied(false);
+      setNotice(
+        'Clipboard access is unavailable. Please select and copy the recovery codes manually.',
+      );
     }
   };
 
@@ -163,7 +248,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
     a.href = url;
     a.download = 'open-music-studio-recovery-codes.txt';
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
   };
 
   return (
@@ -396,6 +481,79 @@ export const AuthView: React.FC<AuthViewProps> = ({
 
             <button type="submit" className="btn btn-primary" disabled={busy}>
               {busy ? 'Verifying...' : 'Verify & Unlock Studio'}
+            </button>
+          </form>
+        )}
+
+        {step === 'force_password_change' && (
+          <form
+            onSubmit={(e) => void handleForcePasswordChange(e)}
+            style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <KeyRound size={20} color="var(--accent)" />
+              <h1 className="card-title" style={{ fontSize: 18 }}>
+                Change Temporary Password
+              </h1>
+            </div>
+            <p className="page-subtitle" style={{ margin: 0 }}>
+              {email ? `Signed in as ${email}. ` : ''}
+              You must set a new permanent password before entering the studio.
+            </p>
+
+            <label className="field">
+              <span className="field-label">Current Temporary Password</span>
+              <input
+                type="password"
+                className="input"
+                autoComplete="current-password"
+                required
+                value={currentTempPassword}
+                onChange={(e) => setCurrentTempPassword(e.target.value)}
+              />
+            </label>
+
+            <div className="field">
+              <label className="field">
+                <span className="field-label">New Password</span>
+                <input
+                  type="password"
+                  className="input"
+                  autoComplete="new-password"
+                  minLength={12}
+                  required
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                />
+              </label>
+              <span style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>
+                Minimum 12 characters with uppercase, lowercase, and a digit.
+              </span>
+            </div>
+
+            <label className="field">
+              <span className="field-label">Confirm New Password</span>
+              <input
+                type="password"
+                className="input"
+                autoComplete="new-password"
+                minLength={12}
+                required
+                value={confirmNewPassword}
+                onChange={(e) => setConfirmNewPassword(e.target.value)}
+              />
+            </label>
+
+            <button type="submit" className="btn btn-primary" disabled={busy}>
+              {busy ? 'Updating Password...' : 'Update Password & Continue'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={busy}
+              onClick={() => void handleForcePasswordSignOut()}
+            >
+              Sign Out / Use another account
             </button>
           </form>
         )}

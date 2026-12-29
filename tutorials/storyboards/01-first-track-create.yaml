@@ -1,7 +1,7 @@
 title: "Create Your First Track in Open Music Studio"
 slug: oms-first-track-create
 presenter:
-  avatar_id: avatar-maya
+  avatar_id: avatar-maya-live
   voice_id: voice-warm-guide
 aspect_ratio: "16:9"
 fps: 30
@@ -10,7 +10,8 @@ theme:
   background_color: "#1c1917"
   surface_color: "#292524"
   text_color: "#fafaf9"
-  bubble_style: circle
+  bubble_style: card
+  burn_captions: false
 intro:
   enabled: true
   subtitle: "From idea to live generation queue in two minutes"

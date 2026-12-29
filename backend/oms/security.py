@@ -8,6 +8,7 @@ import hmac
 import json
 import re
 import secrets
+import string
 import time
 import unicodedata
 from collections import deque
@@ -42,6 +43,7 @@ _RECOVERY_ARGON2 = PasswordHasher(
 _DUMMY_PASSWORD_HASH = _ARGON2.hash("oms-dummy-constant-time-sentinel-value")
 
 _RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+_TEMP_PASSWORD_SYMBOLS = "!@#$%^&*-_+="
 
 # Case-insensitive XML delimiter & Qwen/LLM control tags with optional whitespace/attributes.
 _XML_DELIMITER_TAG_RE = re.compile(
@@ -101,6 +103,24 @@ def validate_password_policy(password: str) -> None:
     has_digit = any(c.isdigit() for c in password)
     if not (has_upper and has_lower and has_digit):
         raise ValueError("Password must include uppercase, lowercase, and numeric characters")
+
+
+def generate_temp_password(length: int = 16) -> str:
+    """Generate a CSPRNG temporary password satisfying the password policy."""
+    if length < 16:
+        raise ValueError("Temporary password length must be at least 16 characters")
+    alphabet = string.ascii_uppercase + string.ascii_lowercase + string.digits + _TEMP_PASSWORD_SYMBOLS
+    chars = [
+        secrets.choice(string.ascii_uppercase),
+        secrets.choice(string.ascii_lowercase),
+        secrets.choice(string.digits),
+        secrets.choice(_TEMP_PASSWORD_SYMBOLS),
+    ]
+    chars.extend(secrets.choice(alphabet) for _ in range(length - len(chars)))
+    secrets.SystemRandom().shuffle(chars)
+    password = "".join(chars)
+    validate_password_policy(password)
+    return password
 
 
 def hash_password(password: str) -> str:
@@ -430,11 +450,18 @@ class SlidingWindowRateLimiter:
             return None
         return bucket
 
-    def is_limited(self, key: str, now: float | None = None) -> tuple[bool, int]:
+    def is_limited(
+        self,
+        key: str,
+        now: float | None = None,
+        *,
+        max_attempts: int | None = None,
+    ) -> tuple[bool, int]:
         ts = time.monotonic() if now is None else now
         self._evict_expired(ts)
         bucket = self._prune(key, ts)
-        if bucket is not None and len(bucket) >= self.max_attempts:
+        limit = self.max_attempts if max_attempts is None else max_attempts
+        if bucket is not None and len(bucket) >= limit:
             retry_after = max(1, int(self.window_seconds - (ts - bucket[0])))
             return True, retry_after
         return False, 0
@@ -454,13 +481,27 @@ class SlidingWindowRateLimiter:
     def reset(self, key: str) -> None:
         self._events.pop(key, None)
 
+    def reset_matching_suffix(self, suffix: str, *, prefix: str = "") -> int:
+        """Remove rate-limiter keys matching optional prefix and suffix; return count removed."""
+        if not suffix:
+            return 0
+        matched = [k for k in self._events if k.startswith(prefix) and k.endswith(suffix)]
+        for k in matched:
+            self._events.pop(k, None)
+        return len(matched)
+
 
 # ---------------------------------------------------------------------------
 # Prompt Injection / Untrusted Text Sanitizer & StruQ Delimiter Framing
 # ---------------------------------------------------------------------------
 
 
-def sanitize_untrusted_text(text: str, max_length: int) -> str:
+def sanitize_untrusted_text(
+    text: str,
+    max_length: int,
+    *,
+    single_line: bool = False,
+) -> str:
     """Normalize NFKC, strip unsafe Unicode Cc/Cf/bidi/tag chars, and neutralize XML/LLM control tokens."""
     if not text:
         return ""
@@ -470,6 +511,8 @@ def sanitize_untrusted_text(text: str, max_length: int) -> str:
     cleaned = _INST_MARKER_RE.sub(lambda m: f"({m.group(1)}INST)", cleaned)
     cleaned = _SYS_MARKER_RE.sub(lambda m: f"(({m.group(1)}SYS))", cleaned)
     cleaned = _CHATML_TOKEN_RE.sub(lambda m: f"[|{m.group(1)}|]", cleaned)
+    if single_line:
+        cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned[:max_length].strip()
 
 

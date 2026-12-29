@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from oms.audit import (
@@ -25,6 +26,7 @@ from oms.auth import (
     get_client_ip,
     get_correlation_id,
     get_db,
+    get_rate_limiter,
     get_settings,
     get_sse_broker,
     get_storage,
@@ -33,10 +35,14 @@ from oms.auth import (
 from oms.config import Settings
 from oms.housekeeping import ensure_default_retention_policies, execute_cleanup, preview_cleanup
 from oms.models import (
+    AudioSeed,
     AuditEvent,
+    Job,
     MFARecoveryCode,
     RetentionPolicy,
     Session as DBSession,
+    Track,
+    TrackStem,
     UsageQuota,
     User,
     UserMFA,
@@ -44,6 +50,7 @@ from oms.models import (
     utcnow,
 )
 from oms.schemas import (
+    AdminPasswordResetRequest,
     AdminQuotaUpdate,
     AdminUserCreate,
     AdminUserUpdate,
@@ -52,10 +59,16 @@ from oms.schemas import (
     RetentionPolicyPatch,
     RetentionPolicyUpdate,
 )
-from oms.security import hash_password, sanitize_untrusted_text, validate_password_policy
+from oms.security import (
+    SlidingWindowRateLimiter,
+    generate_temp_password,
+    hash_password,
+    sanitize_untrusted_text,
+    validate_password_policy,
+)
 from oms.serverless import ServerlessWakeCoordinator
 from oms.sse import SSEBroker
-from oms.storage import StorageManager
+from oms.storage import PathTraversalError, StorageManager
 
 logger = logging.getLogger("oms.admin")
 
@@ -64,6 +77,21 @@ router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(re
 
 def get_wake_coordinator(request: Request) -> ServerlessWakeCoordinator:
     return request.app.state.wake_coordinator
+
+
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _email_hash_prefix(email: str) -> str:
+    return hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()[:16]
+
+
+def _pseudonymize_email(email: str) -> str:
+    digest = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()[:24]
+    return f"email_sha256:{digest}"
 
 
 def _serialize_user(user: User, quota: UsageQuota) -> dict[str, Any]:
@@ -75,9 +103,49 @@ def _serialize_user(user: User, quota: UsageQuota) -> dict[str, Any]:
         "is_active": user.is_active,
         "mfa_required": user.mfa_required,
         "mfa_enabled": user.mfa_enabled,
+        "must_change_password": user.must_change_password,
+        "is_locked": bool(user.locked_until and _as_utc(user.locked_until) > utcnow()),
         "created_at": user.created_at.isoformat(),
         "quota": QuotaOut.model_validate(quota).model_dump(),
     }
+
+
+async def _lock_active_admins(db: AsyncSession) -> None:
+    """Serialize active-admin mutations within the current DB transaction."""
+    dialect_name = db.bind.dialect.name if db.bind is not None else ""
+    if dialect_name == "postgresql":
+        await db.execute(
+            select(User.id)
+            .where(User.role == "admin", User.is_active.is_(True))
+            .with_for_update()
+        )
+    elif dialect_name == "sqlite":
+        # Acquire SQLite RESERVED write lock inside the current transaction so concurrent
+        # admin-count checks serialize without triggering "cannot start a transaction within a transaction".
+        await db.execute(
+            update(User)
+            .where(User.role == "admin", User.is_active.is_(True))
+            .values(role="admin")
+        )
+
+
+async def _count_other_active_admins(db: AsyncSession, exclude_user_id: str) -> int:
+    res = await db.execute(
+        select(func.count(User.id)).where(
+            User.role == "admin",
+            User.is_active.is_(True),
+            User.id != exclude_user_id,
+        )
+    )
+    return int(res.scalar_one())
+
+
+async def _clear_pending_mfa_rotation(db: AsyncSession, user_id: str) -> None:
+    await db.execute(
+        update(UserMFA)
+        .where(UserMFA.user_id == user_id)
+        .values(pending_totp_secret_enc=None, pending_created_at=None)
+    )
 
 
 def _emit_high_privilege_log(action: str, actor_id: str, target_id: str, request_id: str | None) -> None:
@@ -128,10 +196,16 @@ async def create_user(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
-    try:
-        validate_password_policy(body.password)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+    if body.generate_temp_password:
+        raw_pw = generate_temp_password()
+        generated_pw: str | None = raw_pw
+    else:
+        raw_pw = body.password or ""
+        generated_pw = None
+        try:
+            validate_password_policy(raw_pw)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
     existing = (await db.execute(select(User).where(User.email == body.email))).scalar_one_or_none()
     if existing is not None:
@@ -139,11 +213,12 @@ async def create_user(
 
     user = User(
         email=body.email,
-        display_name=sanitize_untrusted_text(body.display_name, 120) or "Studio User",
-        password_hash=hash_password(body.password),
+        display_name=sanitize_untrusted_text(body.display_name, 120, single_line=True) or "Studio User",
+        password_hash=hash_password(raw_pw),
         role=body.role,
         is_active=True,
         mfa_required=True,
+        must_change_password=True,
     )
     db.add(user)
     await db.flush()
@@ -157,9 +232,12 @@ async def create_user(
         target_id=user.id,
         ip_address=get_client_ip(request),
         correlation_id=get_correlation_id(request),
-        metadata={"email": user.email, "role": user.role},
+        metadata={"email_sha256": _pseudonymize_email(user.email), "role": user.role, "generated": generated_pw is not None},
     )
-    return _serialize_user(user, quota)
+    resp = _serialize_user(user, quota)
+    if generated_pw is not None:
+        resp["temp_password"] = generated_pw
+    return resp
 
 
 @router.patch("/users/{user_id}")
@@ -170,10 +248,32 @@ async def update_user(
     ctx: AuthContext = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
+    limiter: SlidingWindowRateLimiter = Depends(get_rate_limiter),
 ) -> dict[str, Any]:
     user = await db.get(User, user_id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+    if user.id == ctx.user.id and body.role is not None and body.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot demote your own administrator account",
+        )
+    if user.id == ctx.user.id and body.is_active is False:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot disable your own administrator account",
+        )
+    demoting = body.role is not None and body.role != "admin"
+    disabling = body.is_active is False
+    if user.role == "admin" and user.is_active and (demoting or disabling):
+        await _lock_active_admins(db)
+        if await _count_other_active_admins(db, user.id) < 1:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot demote or disable the last active administrator",
+            )
 
     old_role = user.role
     revoke_sessions = False
@@ -181,7 +281,7 @@ async def update_user(
     password_changed = False
 
     if body.display_name is not None:
-        user.display_name = sanitize_untrusted_text(body.display_name, 120) or user.display_name
+        user.display_name = sanitize_untrusted_text(body.display_name, 120, single_line=True) or user.display_name
     if body.role is not None and body.role != old_role:
         user.role = body.role
         role_changed = True
@@ -192,6 +292,11 @@ async def update_user(
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
         user.password_hash = hash_password(body.password)
+        user.must_change_password = True
+        user.failed_login_count = 0
+        user.locked_until = None
+        await _clear_pending_mfa_rotation(db, user.id)
+        limiter.reset_matching_suffix(f":{_email_hash_prefix(user.email)}", prefix="login:ip_acct:")
         password_changed = True
         revoke_sessions = True
     if body.is_active is not None:
@@ -209,7 +314,7 @@ async def update_user(
         "sessions_revoked": revoke_sessions,
         "password_changed": password_changed,
     }
-    if role_changed or (body.is_active is False):
+    if role_changed or password_changed or (body.is_active is False):
         audit_meta["severity"] = "high_privilege"
         audit_meta["previous_role"] = old_role
         _emit_high_privilege_log(
@@ -239,6 +344,19 @@ async def disable_user(
     user = await db.get(User, user_id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    if user.id == ctx.user.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot disable your own administrator account",
+        )
+    if user.role == "admin" and user.is_active:
+        await _lock_active_admins(db)
+        if await _count_other_active_admins(db, user.id) < 1:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot disable the last active administrator",
+            )
     user.is_active = False
     await _revoke_all_user_sessions(db, user.id)
     _emit_high_privilege_log("admin.user_disabled", ctx.user.id, user.id, get_correlation_id(request))
@@ -306,6 +424,229 @@ async def reset_user_mfa(
         metadata={"severity": "high_privilege"},
     )
     return {"user_id": user.id, "mfa_enabled": False}
+
+
+@router.post("/users/{user_id}/reset-password")
+async def reset_user_password(
+    user_id: str,
+    body: AdminPasswordResetRequest,
+    request: Request,
+    ctx: AuthContext = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+    limiter: SlidingWindowRateLimiter = Depends(get_rate_limiter),
+) -> dict[str, Any]:
+    user = await db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+    if body.generate_temp_password:
+        raw_pw = generate_temp_password()
+    else:
+        raw_pw = body.password or ""
+        try:
+            validate_password_policy(raw_pw)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+    user.password_hash = hash_password(raw_pw)
+    user.must_change_password = True
+    user.failed_login_count = 0
+    user.locked_until = None
+    await _clear_pending_mfa_rotation(db, user.id)
+    limiter.reset_matching_suffix(f":{_email_hash_prefix(user.email)}", prefix="login:ip_acct:")
+    await _revoke_all_user_sessions(db, user.id)
+
+    _emit_high_privilege_log("admin.password_reset", ctx.user.id, user.id, get_correlation_id(request))
+    await append_audit_event(
+        db,
+        action="admin.password_reset",
+        actor_user_id=ctx.user.id,
+        target_type="user",
+        target_id=user.id,
+        ip_address=get_client_ip(request),
+        correlation_id=get_correlation_id(request),
+        metadata={"severity": "high_privilege", "generated": bool(body.generate_temp_password)},
+    )
+    return {
+        "user_id": user.id,
+        "must_change_password": True,
+        "temp_password": raw_pw if body.generate_temp_password else None,
+    }
+
+
+@router.post("/users/{user_id}/unlock")
+async def unlock_user(
+    user_id: str,
+    request: Request,
+    ctx: AuthContext = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+    limiter: SlidingWindowRateLimiter = Depends(get_rate_limiter),
+) -> dict[str, Any]:
+    user = await db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+    user.failed_login_count = 0
+    user.locked_until = None
+    limiter.reset_matching_suffix(f":{_email_hash_prefix(user.email)}", prefix="login:ip_acct:")
+    await append_audit_event(
+        db,
+        action="admin.user_unlocked",
+        actor_user_id=ctx.user.id,
+        target_type="user",
+        target_id=user.id,
+        ip_address=get_client_ip(request),
+        correlation_id=get_correlation_id(request),
+    )
+    return {"user_id": user.id, "is_locked": False}
+
+
+@router.delete("/users/{user_id}")
+async def delete_user(
+    user_id: str,
+    request: Request,
+    ctx: AuthContext = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageManager = Depends(get_storage),
+) -> dict[str, Any]:
+    user = await db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    if user.id == ctx.user.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot delete your own administrator account",
+        )
+    if user.role == "admin" and user.is_active:
+        await _lock_active_admins(db)
+        if await _count_other_active_admins(db, user.id) < 1:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot delete the last active administrator",
+            )
+
+    user.is_active = False
+    await db.execute(
+        update(Job)
+        .where(Job.owner_user_id == user.id, Job.status == "queued")
+        .values(status="cancelled", error_code="USER_DELETED", completed_at=utcnow())
+    )
+    await db.flush()
+
+    active_jobs = int(
+        (
+            await db.execute(
+                select(func.count(Job.id)).where(
+                    Job.owner_user_id == user.id,
+                    Job.status.in_(("claimed", "running")),
+                )
+            )
+        ).scalar_one()
+    )
+    if active_jobs > 0:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete user while a GPU job is running",
+        )
+
+    file_paths: set[str] = set()
+    seed_rows = (
+        await db.execute(
+            select(AudioSeed.storage_rel_path, AudioSeed.peaks_rel_path).where(
+                AudioSeed.owner_user_id == user.id
+            )
+        )
+    ).all()
+    for storage_rel, peaks_rel in seed_rows:
+        if storage_rel:
+            file_paths.add(storage_rel)
+        if peaks_rel:
+            file_paths.add(peaks_rel)
+
+    track_rows = (
+        await db.execute(
+            select(Track.audio_wav_path, Track.audio_mp3_path, Track.peaks_rel_path).where(
+                Track.owner_user_id == user.id
+            )
+        )
+    ).all()
+    for wav_rel, mp3_rel, peaks_rel in track_rows:
+        if wav_rel:
+            file_paths.add(wav_rel)
+        if mp3_rel:
+            file_paths.add(mp3_rel)
+        if peaks_rel:
+            file_paths.add(peaks_rel)
+
+    stem_rows = (
+        await db.execute(
+            select(TrackStem.storage_rel_path, TrackStem.peaks_rel_path).where(
+                TrackStem.owner_user_id == user.id
+            )
+        )
+    ).all()
+    for storage_rel, peaks_rel in stem_rows:
+        if storage_rel:
+            file_paths.add(storage_rel)
+        if peaks_rel:
+            file_paths.add(peaks_rel)
+
+    dir_paths = [
+        f"seeds/{user.id}",
+        f"tracks/{user.id}",
+        f"stems/{user.id}",
+        f"peaks/{user.id}",
+    ]
+    target_email_sha256 = _pseudonymize_email(user.email)
+
+    await append_audit_event(
+        db,
+        action="admin.user_delete_initiated",
+        actor_user_id=ctx.user.id,
+        target_type="user",
+        target_id=user_id,
+        ip_address=get_client_ip(request),
+        correlation_id=get_correlation_id(request),
+        metadata={
+            "severity": "high_privilege",
+            "target_email_sha256": target_email_sha256,
+        },
+    )
+
+    user_to_delete = await db.get(User, user_id)
+    if user_to_delete is not None:
+        await db.delete(user_to_delete)
+        await db.commit()
+
+    reclaimed_bytes = 0
+    for rel_path in list(file_paths) + dir_paths:
+        try:
+            reclaimed_bytes += storage.delete_rel_path(rel_path)
+        except PathTraversalError:
+            logger.warning(
+                "skip_invalid_storage_path_on_user_delete",
+                extra={"target_id": user_id, "rel_path": rel_path},
+            )
+
+    _emit_high_privilege_log("admin.user_deleted", ctx.user.id, user_id, get_correlation_id(request))
+    await append_audit_event(
+        db,
+        action="admin.user_deleted",
+        actor_user_id=ctx.user.id,
+        target_type="user",
+        target_id=user_id,
+        ip_address=get_client_ip(request),
+        correlation_id=get_correlation_id(request),
+        metadata={
+            "severity": "high_privilege",
+            "target_email_sha256": target_email_sha256,
+            "reclaimed_bytes": reclaimed_bytes,
+        },
+    )
+    await db.commit()
+    return {"user_id": user_id, "deleted": True, "reclaimed_bytes": reclaimed_bytes}
 
 
 # ---------------------------------------------------------------------------
@@ -596,7 +937,7 @@ async def housekeeping_execute(
 @router.post("/worker/shutdown")
 async def admin_worker_shutdown(
     request: Request,
-    worker_id: str | None = None,
+    worker_id: str | None = Query(default=None, pattern=r"^[A-Za-z0-9._-]{1,64}$", max_length=64),
     force: bool = False,
     ctx: AuthContext = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
@@ -641,7 +982,11 @@ async def admin_worker_shutdown(
     if serverless_stop is not None:
         metadata["serverless_stop"] = serverless_stop
 
-    target_id = ",".join(draining) if draining else (worker_id or "all")
+    target_id = sanitize_untrusted_text(
+        ",".join(draining) if draining else (worker_id or "all"),
+        128,
+        single_line=True,
+    )
     _emit_high_privilege_log(
         "admin.worker_shutdown_requested", ctx.user.id, target_id, get_correlation_id(request)
     )

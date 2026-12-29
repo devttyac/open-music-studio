@@ -35,6 +35,7 @@ export interface LoginResponse {
   role: UserRole;
   mfa_enrolled: boolean;
   mfa_verified: boolean;
+  must_change_password?: boolean;
   csrf_token: string;
 }
 
@@ -62,8 +63,14 @@ export interface UserProfileOut {
   is_active: boolean;
   mfa_enabled: boolean;
   mfa_verified: boolean;
+  must_change_password?: boolean;
   csrf_token?: string | null;
   quota: QuotaOut;
+}
+
+export interface PasswordChangeResponse {
+  password_changed: boolean;
+  csrf_token: string;
 }
 
 export interface WorkspaceOut {
@@ -445,8 +452,23 @@ export interface AdminUserOut {
   is_active: boolean;
   mfa_required: boolean;
   mfa_enabled: boolean;
+  must_change_password?: boolean;
+  is_locked?: boolean;
+  temp_password?: string | null;
   created_at: string;
   quota: QuotaOut;
+}
+
+export interface AdminPasswordResetResponse {
+  user_id: string;
+  must_change_password: boolean;
+  temp_password: string | null;
+}
+
+export interface AdminDeleteUserResponse {
+  user_id: string;
+  deleted: boolean;
+  reclaimed_bytes: number;
 }
 
 export interface AuditEventOut {

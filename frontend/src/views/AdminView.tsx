@@ -7,9 +7,13 @@
 
 import React, { useEffect, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   KeyRound,
+  LockOpen,
+  Pencil,
   RefreshCw,
   ShieldAlert,
   Sparkles,
@@ -32,7 +36,11 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 
 type AdminTab = 'users' | 'housekeeping' | 'audit';
 
-export const AdminView: React.FC = () => {
+export interface AdminViewProps {
+  currentUserId?: string;
+}
+
+export const AdminView: React.FC<AdminViewProps> = ({ currentUserId }) => {
   const [tab, setTab] = useState<AdminTab>('users');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -41,9 +49,35 @@ export const AdminView: React.FC = () => {
   const [users, setUsers] = useState<AdminUserOut[]>([]);
   const [newEmail, setNewEmail] = useState('');
   const [newName, setNewName] = useState('');
+  const [autoGenPassword, setAutoGenPassword] = useState(true);
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('user');
   const [creatingUser, setCreatingUser] = useState(false);
+
+  // One-time temporary password banner state
+  const [oneTimeTempPw, setOneTimeTempPw] = useState<{ email: string; tempPassword: string } | null>(null);
+  const [copiedTempPw, setCopiedTempPw] = useState(false);
+  const [tempPwCopyError, setTempPwCopyError] = useState<string | null>(null);
+
+  // Edit user modal state
+  const [editingUser, setEditingUser] = useState<AdminUserOut | null>(null);
+  const [editDisplayName, setEditDisplayName] = useState('');
+  const [editRole, setEditRole] = useState<UserRole>('user');
+  const [editUserBusy, setEditUserBusy] = useState(false);
+  const [editUserError, setEditUserError] = useState<string | null>(null);
+
+  // Reset password modal state
+  const [resetPwUser, setResetPwUser] = useState<AdminUserOut | null>(null);
+  const [resetAutoGen, setResetAutoGen] = useState(true);
+  const [resetCustomPw, setResetCustomPw] = useState('');
+  const [resetPwBusy, setResetPwBusy] = useState(false);
+  const [resetPwError, setResetPwError] = useState<string | null>(null);
+
+  // Delete user modal state
+  const [deletingUser, setDeletingUser] = useState<AdminUserOut | null>(null);
+  const [deleteConfirmEmail, setDeleteConfirmEmail] = useState('');
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteUserError, setDeleteUserError] = useState<string | null>(null);
 
   const [editingQuotaUser, setEditingQuotaUser] = useState<AdminUserOut | null>(null);
   const [quotaDraft, setQuotaDraft] = useState<QuotaOut | null>(null);
@@ -105,6 +139,11 @@ export const AdminView: React.FC = () => {
 
   useEffect(() => {
     setError(null);
+    if (tab !== 'users') {
+      setOneTimeTempPw(null);
+      setCopiedTempPw(false);
+      setTempPwCopyError(null);
+    }
     if (tab === 'users') {
       void loadUsers().catch((e) => setError(formatAdminError(e)));
     } else if (tab === 'housekeeping') {
@@ -120,21 +159,152 @@ export const AdminView: React.FC = () => {
     setNotice(null);
     setCreatingUser(true);
     try {
-      const created = await api.admin.createUser({
-        email: newEmail.trim(),
-        display_name: newName.trim(),
-        password: newPassword,
-        role: newRole,
-      });
+      const payload = autoGenPassword
+        ? {
+            email: newEmail.trim(),
+            display_name: newName.trim(),
+            role: newRole,
+            generate_temp_password: true,
+          }
+        : {
+            email: newEmail.trim(),
+            display_name: newName.trim(),
+            password: newPassword,
+            role: newRole,
+            generate_temp_password: false,
+          };
+      const created = await api.admin.createUser(payload);
       setNewEmail('');
       setNewName('');
       setNewPassword('');
+      if (created.temp_password) {
+        setOneTimeTempPw({ email: created.email, tempPassword: created.temp_password });
+        setCopiedTempPw(false);
+        setTempPwCopyError(null);
+      }
       setNotice(`Created user ${created.email}. Mandatory MFA enrollment will trigger on first sign-in.`);
       await loadUsers();
     } catch (err) {
       setError(formatAdminError(err, 'Failed to create user'));
     } finally {
       setCreatingUser(false);
+    }
+  };
+
+  const handleCopyTempPw = async () => {
+    if (!oneTimeTempPw) return;
+    setTempPwCopyError(null);
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+        throw new Error('Clipboard API unavailable');
+      }
+      await navigator.clipboard.writeText(oneTimeTempPw.tempPassword);
+      setCopiedTempPw(true);
+      window.setTimeout(() => setCopiedTempPw(false), 2000);
+    } catch {
+      setCopiedTempPw(false);
+      setTempPwCopyError(
+        'Clipboard access is unavailable. Please select and copy the temporary password manually.',
+      );
+    }
+  };
+
+  const handleOpenEditUser = (u: AdminUserOut) => {
+    setEditingUser(u);
+    setEditDisplayName(u.display_name);
+    setEditRole(u.role);
+    setEditUserError(null);
+  };
+
+  const handleConfirmEditUser = async () => {
+    if (!editingUser) return;
+    const trimmedName = editDisplayName.trim();
+    if (!trimmedName) {
+      setEditUserError('Display name cannot be empty.');
+      return;
+    }
+    setEditUserBusy(true);
+    setEditUserError(null);
+    try {
+      const payload: { display_name?: string; role?: UserRole } = {
+        display_name: trimmedName,
+      };
+      if (editingUser.id !== currentUserId) {
+        payload.role = editRole;
+      }
+      await api.admin.updateUser(editingUser.id, payload);
+      setNotice(`Updated account details for ${editingUser.email}.`);
+      setEditingUser(null);
+      setEditUserError(null);
+      await loadUsers();
+    } catch (err) {
+      setEditUserError(formatAdminError(err, 'Failed to update user'));
+    } finally {
+      setEditUserBusy(false);
+    }
+  };
+
+  const handleConfirmResetPassword = async () => {
+    if (!resetPwUser) return;
+    setResetPwError(null);
+    if (!resetAutoGen && resetCustomPw.length < 12) {
+      setResetPwError('Temporary password must be at least 12 characters.');
+      return;
+    }
+    setResetPwBusy(true);
+    setError(null);
+    try {
+      const res = await api.admin.resetPassword(
+        resetPwUser.id,
+        resetAutoGen
+          ? { generate_temp_password: true }
+          : { password: resetCustomPw, generate_temp_password: false },
+      );
+      if (res.temp_password) {
+        setOneTimeTempPw({ email: resetPwUser.email, tempPassword: res.temp_password });
+        setCopiedTempPw(false);
+        setTempPwCopyError(null);
+      }
+      setNotice(`Password reset for ${resetPwUser.email}. User must change it on next login.`);
+      setResetPwUser(null);
+      setResetCustomPw('');
+      setResetAutoGen(true);
+      await loadUsers();
+    } catch (err) {
+      setResetPwError(formatAdminError(err, 'Failed to reset password'));
+    } finally {
+      setResetPwBusy(false);
+    }
+  };
+
+  const handleUnlockUser = async (u: AdminUserOut) => {
+    setError(null);
+    try {
+      await api.admin.unlockUser(u.id);
+      setNotice(`Unlocked account ${u.email}.`);
+      await loadUsers();
+    } catch (err) {
+      setError(formatAdminError(err, 'Failed to unlock user'));
+    }
+  };
+
+  const handleConfirmDeleteUser = async () => {
+    if (!deletingUser || deleteConfirmEmail.trim() !== deletingUser.email) return;
+    setDeleteBusy(true);
+    setDeleteUserError(null);
+    try {
+      const res = await api.admin.deleteUser(deletingUser.id);
+      setNotice(
+        `Deleted user ${deletingUser.email} and reclaimed ${formatBytes(res.reclaimed_bytes)}. Audit logs preserved.`,
+      );
+      setDeletingUser(null);
+      setDeleteConfirmEmail('');
+      setDeleteUserError(null);
+      await loadUsers();
+    } catch (err) {
+      setDeleteUserError(formatAdminError(err, 'Failed to delete user'));
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
@@ -292,6 +462,55 @@ export const AdminView: React.FC = () => {
       )}
       {notice && <div className="banner banner-ok">{notice}</div>}
 
+      {tab === 'users' && oneTimeTempPw && (
+        <div
+          className="card"
+          role="status"
+          data-testid="one-time-temp-password-banner"
+          style={{ borderColor: 'var(--accent)', gap: 10 }}
+        >
+          <div className="card-header" style={{ marginBottom: 0 }}>
+            <div>
+              <h2 className="card-title" style={{ fontSize: 15 }}>
+                Temporary Password for {oneTimeTempPw.email}
+              </h2>
+              <p className="page-subtitle" style={{ margin: '2px 0 0' }}>
+                Shown once — share securely; user must change it on first login.
+              </p>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" className="btn btn-sm btn-primary" onClick={() => void handleCopyTempPw()}>
+                {copiedTempPw ? <Check size={14} /> : <Copy size={14} />}
+                <span>{copiedTempPw ? 'Copied' : 'Copy'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setOneTimeTempPw(null);
+                  setCopiedTempPw(false);
+                  setTempPwCopyError(null);
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+          {tempPwCopyError && (
+            <div className="banner banner-warn" role="alert">
+              {tempPwCopyError}
+            </div>
+          )}
+          <div
+            className="recovery-code"
+            data-testid="temp-password-value"
+            style={{ textAlign: 'left', padding: '9px 12px', userSelect: 'all' }}
+          >
+            {oneTimeTempPw.tempPassword}
+          </div>
+        </div>
+      )}
+
       {/* TAB 1: USERS & QUOTAS */}
       {tab === 'users' && (
         <>
@@ -325,8 +544,10 @@ export const AdminView: React.FC = () => {
                 <input
                   type="password"
                   className="input"
-                  required
+                  required={!autoGenPassword}
+                  disabled={autoGenPassword}
                   minLength={12}
+                  placeholder={autoGenPassword ? 'Auto-generated on submit' : 'Minimum 12 characters'}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                 />
@@ -343,6 +564,17 @@ export const AdminView: React.FC = () => {
                 </select>
               </label>
             </div>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={autoGenPassword}
+                onChange={(e) => {
+                  setAutoGenPassword(e.target.checked);
+                  if (e.target.checked) setNewPassword('');
+                }}
+              />
+              <span>Auto-generate temporary password</span>
+            </label>
             <div>
               <button type="submit" className="btn btn-primary" disabled={creatingUser}>
                 <UserPlus size={15} />
@@ -359,73 +591,124 @@ export const AdminView: React.FC = () => {
                   <tr>
                     <th>User</th>
                     <th>Role / Status</th>
-                    <th>MFA</th>
                     <th>Quotas</th>
                     <th>Features</th>
                     <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {users.map((u) => (
-                    <tr key={u.id}>
-                      <td>
-                        <div style={{ fontWeight: 600 }}>{u.display_name}</div>
-                        <div style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>{u.email}</div>
-                      </td>
-                      <td>
-                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                          <span className="badge">{u.role}</span>
-                          <span className={`badge${u.is_active ? ' badge-ok' : ' badge-danger'}`}>
-                            {u.is_active ? 'Active' : 'Disabled'}
-                          </span>
-                        </div>
-                      </td>
-                      <td>
-                        <span className={`badge${u.mfa_enabled ? ' badge-ok' : ' badge-warn'}`}>
-                          {u.mfa_enabled ? 'Enrolled' : 'Pending'}
-                        </span>
-                      </td>
-                      <td className="mono" style={{ fontSize: 11.5 }}>
-                        {u.quota.daily_job_limit}/d · {u.quota.monthly_cu_budget} CU · {u.quota.storage_quota_mb} MB
-                      </td>
-                      <td>
-                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                          <span className={`badge${u.quota.can_use_covers ? ' badge-ok' : ''}`}>Covers</span>
-                          <span className={`badge${u.quota.can_use_stems ? ' badge-ok' : ''}`}>Stems</span>
-                          <span className={`badge${u.quota.can_use_batch ? ' badge-ok' : ''}`}>Batch</span>
-                        </div>
-                      </td>
-                      <td>
-                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-slate"
-                            onClick={() => {
-                              setEditingQuotaUser(u);
-                              setQuotaDraft({ ...u.quota });
-                            }}
-                          >
-                            Edit Quota
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => void handleResetMfa(u)}
-                          >
-                            <KeyRound size={13} />
-                            <span>Reset MFA</span>
-                          </button>
-                          <button
-                            type="button"
-                            className={`btn btn-sm${u.is_active ? ' btn-danger' : ' btn-primary'}`}
-                            onClick={() => void handleToggleUserActive(u)}
-                          >
-                            {u.is_active ? 'Disable' : 'Enable'}
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                  {users.map((u) => {
+                    const isSelf = Boolean(currentUserId && u.id === currentUserId);
+                    return (
+                      <tr key={u.id}>
+                        <td>
+                          <div style={{ fontWeight: 600 }}>{u.display_name}</div>
+                          <div style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>{u.email}</div>
+                        </td>
+                        <td>
+                          <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                            <span className="badge">{u.role}</span>
+                            <span className={`badge${u.is_active ? ' badge-ok' : ' badge-danger'}`}>
+                              {u.is_active ? 'Active' : 'Disabled'}
+                            </span>
+                            <span className={`badge${u.mfa_enabled ? ' badge-ok' : ' badge-warn'}`}>
+                              {u.mfa_enabled ? 'MFA On' : 'MFA Pending'}
+                            </span>
+                            {u.must_change_password && (
+                              <span className="badge badge-warn">Password Reset Pending</span>
+                            )}
+                            {u.is_locked && (
+                              <span className="badge badge-danger">Locked</span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="mono" style={{ fontSize: 11.5 }}>
+                          {u.quota.daily_job_limit}/d · {u.quota.monthly_cu_budget} CU · {u.quota.storage_quota_mb} MB
+                        </td>
+                        <td>
+                          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                            <span className={`badge${u.quota.can_use_covers ? ' badge-ok' : ''}`}>Covers</span>
+                            <span className={`badge${u.quota.can_use_stems ? ' badge-ok' : ''}`}>Stems</span>
+                            <span className={`badge${u.quota.can_use_batch ? ' badge-ok' : ''}`}>Batch</span>
+                          </div>
+                        </td>
+                        <td>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => handleOpenEditUser(u)}
+                            >
+                              <Pencil size={13} />
+                              <span>Edit</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => {
+                                setResetPwUser(u);
+                                setResetAutoGen(true);
+                                setResetCustomPw('');
+                                setResetPwError(null);
+                              }}
+                            >
+                              <KeyRound size={13} />
+                              <span>Reset Password</span>
+                            </button>
+                            {u.is_locked && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                onClick={() => void handleUnlockUser(u)}
+                              >
+                                <LockOpen size={13} />
+                                <span>Unlock</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => void handleResetMfa(u)}
+                            >
+                              <KeyRound size={13} />
+                              <span>Reset MFA</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-slate"
+                              onClick={() => {
+                                setEditingQuotaUser(u);
+                                setQuotaDraft({ ...u.quota });
+                              }}
+                            >
+                              Edit Quota
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn btn-sm${u.is_active ? ' btn-danger' : ' btn-primary'}`}
+                              disabled={isSelf && u.is_active}
+                              onClick={() => void handleToggleUserActive(u)}
+                            >
+                              {u.is_active ? 'Disable' : 'Enable'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger"
+                              disabled={isSelf}
+                              onClick={() => {
+                                setDeletingUser(u);
+                                setDeleteConfirmEmail('');
+                                setDeleteUserError(null);
+                              }}
+                            >
+                              <Trash2 size={13} />
+                              <span>Delete</span>
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -764,6 +1047,152 @@ export const AdminView: React.FC = () => {
           </div>
         </section>
       )}
+
+      {/* NATIVE <dialog> FOR EDIT USER */}
+      <ConfirmDialog
+        open={Boolean(editingUser)}
+        title={editingUser ? `Edit User: ${editingUser.email}` : 'Edit User'}
+        confirmLabel="Save Changes"
+        confirmTone="primary"
+        busy={editUserBusy}
+        onConfirm={handleConfirmEditUser}
+        onClose={() => {
+          setEditingUser(null);
+          setEditUserError(null);
+        }}
+      >
+        {editingUser && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {editUserError && (
+              <div className="banner banner-error" role="alert">
+                {editUserError}
+              </div>
+            )}
+            <label className="field">
+              <span className="field-label">Display Name</span>
+              <input
+                type="text"
+                className="input"
+                value={editDisplayName}
+                onChange={(e) => setEditDisplayName(e.target.value)}
+              />
+            </label>
+            <div className="field">
+              <label className="field">
+                <span className="field-label">Role</span>
+                <select
+                  className="select"
+                  disabled={Boolean(currentUserId && editingUser.id === currentUserId)}
+                  value={editRole}
+                  onChange={(e) => setEditRole(e.target.value as UserRole)}
+                >
+                  <option value="user">Standard User</option>
+                  <option value="admin">Administrator</option>
+                </select>
+              </label>
+              {currentUserId && editingUser.id === currentUserId && (
+                <span style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>
+                  You cannot change or demote your own role.
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+      </ConfirmDialog>
+
+      {/* NATIVE <dialog> FOR RESET USER PASSWORD */}
+      <ConfirmDialog
+        open={Boolean(resetPwUser)}
+        title={resetPwUser ? `Reset Password: ${resetPwUser.email}` : 'Reset Password'}
+        confirmLabel="Reset Password"
+        confirmTone="primary"
+        busy={resetPwBusy}
+        onConfirm={handleConfirmResetPassword}
+        onClose={() => {
+          setResetPwUser(null);
+          setResetCustomPw('');
+          setResetAutoGen(true);
+          setResetPwError(null);
+        }}
+      >
+        {resetPwUser && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <p style={{ margin: 0, fontSize: 13, color: 'var(--fg-muted)' }}>
+              The user will be required to change this temporary password on their next sign-in.
+            </p>
+            {resetPwError && (
+              <div className="banner banner-error" role="alert">
+                {resetPwError}
+              </div>
+            )}
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={resetAutoGen}
+                onChange={(e) => {
+                  setResetAutoGen(e.target.checked);
+                  if (e.target.checked) setResetCustomPw('');
+                }}
+              />
+              <span>Auto-generate temporary password</span>
+            </label>
+            {!resetAutoGen && (
+              <label className="field">
+                <span className="field-label">Custom Temporary Password (12+ chars)</span>
+                <input
+                  type="password"
+                  className="input"
+                  minLength={12}
+                  value={resetCustomPw}
+                  onChange={(e) => setResetCustomPw(e.target.value)}
+                />
+              </label>
+            )}
+          </div>
+        )}
+      </ConfirmDialog>
+
+      {/* NATIVE <dialog> FOR DELETE USER */}
+      <ConfirmDialog
+        open={Boolean(deletingUser)}
+        title={deletingUser ? `Permanently Delete ${deletingUser.email}?` : 'Delete User'}
+        confirmLabel="Permanently Delete User"
+        confirmTone="danger"
+        confirmDisabled={!deletingUser || deleteConfirmEmail.trim() !== deletingUser.email}
+        busy={deleteBusy}
+        onConfirm={handleConfirmDeleteUser}
+        onClose={() => {
+          setDeletingUser(null);
+          setDeleteConfirmEmail('');
+          setDeleteUserError(null);
+        }}
+      >
+        {deletingUser && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {deleteUserError && (
+              <div className="banner banner-error" role="alert">
+                {deleteUserError}
+              </div>
+            )}
+            <div className="banner banner-error">
+              This action is irreversible. All workspaces, tracks, audio seeds, stems, jobs, and audio files owned by{' '}
+              <strong>{deletingUser.email}</strong> will be permanently deleted. Tamper-evident audit log entries are preserved.
+            </div>
+            <label className="field">
+              <span className="field-label">
+                Type <strong>{deletingUser.email}</strong> to confirm deletion
+              </span>
+              <input
+                type="email"
+                className="input"
+                placeholder={deletingUser.email}
+                value={deleteConfirmEmail}
+                onChange={(e) => setDeleteConfirmEmail(e.target.value)}
+              />
+            </label>
+          </div>
+        )}
+      </ConfirmDialog>
 
       {/* NATIVE <dialog> FOR 1-BUTTON DRY-RUN -> EXECUTE CLEANUP */}
       <ConfirmDialog
