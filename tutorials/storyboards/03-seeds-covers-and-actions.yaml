@@ -1,7 +1,7 @@
 title: "Audio Seeds, Covers, and Slash Actions"
 slug: oms-seeds-covers-actions
 presenter:
-  avatar_id: avatar-maya
+  avatar_id: avatar-maya-live
   voice_id: voice-warm-guide
 aspect_ratio: "16:9"
 fps: 30
@@ -10,7 +10,8 @@ theme:
   background_color: "#1c1917"
   surface_color: "#292524"
   text_color: "#fafaf9"
-  bubble_style: circle
+  bubble_style: card
+  burn_captions: false
 intro:
   enabled: true
   subtitle: "Upload audio seeds, guide covers, and launch commands fast"
@@ -38,19 +39,22 @@ scenes:
     narration: "Pick your microphone input device, check the live level meter, and save a clean reference take directly to use as a cover seed."
     url: "http://127.0.0.1:5173/"
     actions:
+      - type: click
+        selector: "button.nav-btn:has-text('Seeds & Voices')"
+        ms: 450
       - type: hover
         selector: "[aria-label='Microphone recorder']"
         ms: 400
     focus_selector: "[aria-label='Microphone recorder']"
     zoom_scale: 1.2
     callout: "Use any seed for Cover jobs"
-    dock: top-right
+    dock: bottom-left
   - id: open-actions-palette
     title: "Run Slash Commands Anywhere"
-    narration: "Handing over to Liam for a quick power-user tip: click Actions or press slash to filter reverse audio, MIDI export, vocal tune, or video tutorials."
+    narration: "Liam here with a quick power-user tip: click Actions or press slash to filter reverse audio, MIDI export, vocal tune, or video tutorials."
     url: "http://127.0.0.1:5173/"
     presenter:
-      avatar_id: avatar-liam
+      avatar_id: avatar-liam-live
       voice_id: voice-crisp-analyst
     actions:
       - type: click

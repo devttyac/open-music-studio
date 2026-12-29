@@ -1115,6 +1115,14 @@
   display: block;
 }
 
+.tutorial-popup-video::cue {
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  line-height: 1.35;
+  color: #f8fafc;
+  background-color: rgba(15, 23, 42, 0.86);
+}
+
 .tutorial-chapters {
   display: flex;
   flex-wrap: wrap;

@@ -1,6 +1,8 @@
 /** Typed Open Music Studio API client with credentials:'include', x-csrf-token, and SSE live subscriber. */
 
 import type {
+  AdminDeleteUserResponse,
+  AdminPasswordResetResponse,
   AdminUserOut,
   AudioSeedOut,
   AuditEventOut,
@@ -21,6 +23,7 @@ import type {
   MFASetupResponse,
   MFAVerifyResponse,
   MyStatsOut,
+  PasswordChangeResponse,
   PeaksPayload,
   QuotaOut,
   RetentionPolicyOut,
@@ -309,6 +312,46 @@ export const api = {
         method: 'POST',
         body: { password, totp_code: totpCode },
       });
+    },
+
+    async changePassword(
+      currentPassword: string,
+      newPassword: string,
+      totpCode?: string,
+    ): Promise<PasswordChangeResponse> {
+      const body: { current_password: string; new_password: string; totp_code?: string } = {
+        current_password: currentPassword,
+        new_password: newPassword,
+      };
+      if (totpCode && totpCode.trim()) {
+        body.totp_code = totpCode.trim();
+      }
+      const res = await apiRequest<PasswordChangeResponse>('/api/auth/password/change', {
+        method: 'POST',
+        body,
+      });
+      if (res.csrf_token) {
+        setCsrfToken(res.csrf_token);
+      }
+      return res;
+    },
+
+    startMfaRotate(password: string, totpCode: string): Promise<MFASetupResponse> {
+      return apiRequest<MFASetupResponse>('/api/auth/mfa/rotate/start', {
+        method: 'POST',
+        body: { password, totp_code: totpCode },
+      });
+    },
+
+    async confirmMfaRotate(newTotpCode: string): Promise<MFAVerifyResponse> {
+      const res = await apiRequest<MFAVerifyResponse>('/api/auth/mfa/rotate/confirm', {
+        method: 'POST',
+        body: { new_totp_code: newTotpCode },
+      });
+      if (res.csrf_token) {
+        setCsrfToken(res.csrf_token);
+      }
+      return res;
     },
   },
 
@@ -655,10 +698,14 @@ export const api = {
     createUser(body: {
       email: string;
       display_name: string;
-      password: string;
       role: UserRole;
-    }): Promise<AdminUserOut> {
-      return apiRequest<AdminUserOut>('/api/admin/users', { method: 'POST', body });
+      password?: string;
+      generate_temp_password?: boolean;
+    }): Promise<AdminUserOut & { temp_password?: string | null }> {
+      return apiRequest<AdminUserOut & { temp_password?: string | null }>('/api/admin/users', {
+        method: 'POST',
+        body,
+      });
     },
     updateUser(
       userId: string,
@@ -668,6 +715,27 @@ export const api = {
         method: 'PATCH',
         body,
       });
+    },
+    resetPassword(
+      userId: string,
+      body: { password?: string; generate_temp_password?: boolean },
+    ): Promise<AdminPasswordResetResponse> {
+      return apiRequest<AdminPasswordResetResponse>(
+        `/api/admin/users/${encodeURIComponent(userId)}/reset-password`,
+        { method: 'POST', body },
+      );
+    },
+    unlockUser(userId: string): Promise<{ user_id: string; is_locked: boolean }> {
+      return apiRequest<{ user_id: string; is_locked: boolean }>(
+        `/api/admin/users/${encodeURIComponent(userId)}/unlock`,
+        { method: 'POST' },
+      );
+    },
+    deleteUser(userId: string): Promise<AdminDeleteUserResponse> {
+      return apiRequest<AdminDeleteUserResponse>(
+        `/api/admin/users/${encodeURIComponent(userId)}`,
+        { method: 'DELETE' },
+      );
     },
     disableUser(userId: string): Promise<{ user_id: string; is_active: boolean }> {
       return apiRequest(`/api/admin/users/${encodeURIComponent(userId)}/disable`, { method: 'POST' });

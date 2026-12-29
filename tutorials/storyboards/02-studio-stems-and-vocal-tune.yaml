@@ -1,7 +1,7 @@
 title: "Studio Stems and Vocal Tune Walkthrough"
 slug: oms-studio-stems-vocal-tune
 presenter:
-  avatar_id: avatar-liam
+  avatar_id: avatar-liam-live
   voice_id: voice-crisp-analyst
 aspect_ratio: "16:9"
 fps: 30
@@ -10,7 +10,8 @@ theme:
   background_color: "#1c1917"
   surface_color: "#292524"
   text_color: "#fafaf9"
-  bubble_style: circle
+  bubble_style: card
+  burn_captions: false
 intro:
   enabled: true
   subtitle: "Separate 4 stems and pitch-correct vocals locally"
@@ -38,6 +39,9 @@ scenes:
     narration: "Vocal Tune runs locally on CPU DSP with zero GPU cost. Choose a key and scale, or keep Auto detection enabled, and preserve natural formants."
     url: "http://127.0.0.1:5173/"
     actions:
+      - type: click
+        selector: "button.nav-btn:has-text('Studio')"
+        ms: 450
       - type: scroll
         selector: "[data-testid='studio-vocal-tune-panel']"
         ms: 400
@@ -50,6 +54,9 @@ scenes:
     narration: "After Demucs splits vocals, drums, bass, and other, mute or solo lanes, adjust faders in real time, and export a ZIP bundle or bounced master."
     url: "http://127.0.0.1:5173/"
     actions:
+      - type: click
+        selector: "button.nav-btn:has-text('Studio')"
+        ms: 450
       - type: scroll
         selector: "[aria-label='4-stem mixer']"
         ms: 450

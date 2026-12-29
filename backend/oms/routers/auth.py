@@ -6,7 +6,7 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from oms.audit import append_audit_event
@@ -27,14 +27,18 @@ from oms.auth import (
     set_session_cookie,
 )
 from oms.config import Settings
-from oms.models import MFARecoveryCode, User, UserMFA, utcnow
+from oms.models import MFARecoveryCode, Session as DBSession, User, UserMFA, utcnow
 from oms.schemas import (
     LoginRequest,
     LoginResponse,
     MFARecoveryRequest,
+    MFARotateConfirmRequest,
+    MFARotateStartRequest,
     MFASetupResponse,
     MFAVerifyRequest,
     MFAVerifyResponse,
+    PasswordChangeRequest,
+    PasswordChangeResponse,
     QuotaOut,
     RegenerateRecoveryCodesRequest,
     RegenerateRecoveryCodesResponse,
@@ -47,7 +51,9 @@ from oms.security import (
     encrypt_totp_secret,
     generate_recovery_codes,
     generate_totp_secret,
+    hash_password,
     hash_recovery_code,
+    validate_password_policy,
     verify_dummy_password,
     verify_password,
     verify_recovery_code,
@@ -55,6 +61,8 @@ from oms.security import (
 )
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+_MFA_ROTATE_TTL_SECONDS = 900
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -74,8 +82,15 @@ def _record_auth_failure(request: Request, reason: str) -> None:
         metrics.record_auth_failure(reason)
 
 
-def _enforce_rate_limit(limiter: SlidingWindowRateLimiter, key: str, request: Request, reason: str) -> None:
-    limited, retry_after = limiter.is_limited(key)
+def _enforce_rate_limit(
+    limiter: SlidingWindowRateLimiter,
+    key: str,
+    request: Request,
+    reason: str,
+    *,
+    max_attempts: int | None = None,
+) -> None:
+    limited, retry_after = limiter.is_limited(key, max_attempts=max_attempts)
     if limited:
         _record_auth_failure(request, reason)
         raise HTTPException(
@@ -87,6 +102,19 @@ def _enforce_rate_limit(limiter: SlidingWindowRateLimiter, key: str, request: Re
             },
             headers={"Retry-After": str(retry_after)},
         )
+
+
+async def _consume_totp_step(db: AsyncSession, user_id: str, step: int) -> bool:
+    """Atomically advance last_used_step to prevent concurrent TOTP replay races."""
+    res = await db.execute(
+        update(UserMFA)
+        .where(
+            UserMFA.user_id == user_id,
+            or_(UserMFA.last_used_step.is_(None), UserMFA.last_used_step < step),
+        )
+        .values(last_used_step=step)
+    )
+    return bool(res.rowcount == 1)
 
 
 @router.post("/login", response_model=LoginResponse)
@@ -104,8 +132,9 @@ async def login(
     ip_key = f"login:ip:{ip}"
     ip_acct_key = f"login:ip_acct:{ip}:{email_hash_prefix}"
 
-    # Rate-limit on IP and (IP, email_hash) only — never unauthenticated global email DoS.
-    _enforce_rate_limit(limiter, ip_key, request, "login_rate_limited")
+    # Rate-limit on IP (higher shared-NAT threshold) and (IP, email_hash) — never unauthenticated global email DoS.
+    ip_limit = max(settings.account_lockout_max_attempts, settings.rate_limit_max_attempts * 5)
+    _enforce_rate_limit(limiter, ip_key, request, "login_rate_limited", max_attempts=ip_limit)
     _enforce_rate_limit(limiter, ip_acct_key, request, "login_rate_limited")
 
     user = (await db.execute(select(User).where(User.email == payload.email))).scalar_one_or_none()
@@ -129,7 +158,7 @@ async def login(
         attempts = limiter.record_failure(ip_acct_key)
         if user is not None and not is_locked:
             user.failed_login_count += 1
-            if user.failed_login_count >= settings.rate_limit_max_attempts:
+            if user.failed_login_count >= settings.account_lockout_max_attempts:
                 user.locked_until = now + timedelta(seconds=settings.rate_limit_window_seconds)
         reason = "account_locked" if (password_ok and is_locked) else "invalid_credentials"
         _record_auth_failure(request, reason)
@@ -193,6 +222,7 @@ async def login(
         role=user.role,
         mfa_enrolled=user.mfa_enabled,
         mfa_verified=sess.mfa_verified,
+        must_change_password=user.must_change_password,
         csrf_token=raw_csrf,
     )
 
@@ -236,6 +266,7 @@ async def get_me(
         is_active=ctx.user.is_active,
         mfa_enabled=ctx.user.mfa_enabled,
         mfa_verified=ctx.session.mfa_verified,
+        must_change_password=ctx.user.must_change_password,
         csrf_token=csrf_token,
         quota=QuotaOut.model_validate(ctx.quota),
     )
@@ -468,8 +499,33 @@ async def _consume_recovery_code(
             detail="Invalid or already-used recovery code",
         )
 
+    upd = await db.execute(
+        update(MFARecoveryCode)
+        .where(
+            MFARecoveryCode.id == matched.id,
+            MFARecoveryCode.used_at.is_(None),
+        )
+        .values(used_at=utcnow())
+    )
+    if upd.rowcount != 1:
+        user_id = ctx.user.id
+        await db.rollback()
+        limiter.record_failure(rate_key)
+        _record_auth_failure(request, "mfa_recovery_invalid")
+        await append_audit_event(
+            db,
+            action="auth.mfa_recovery_failed",
+            actor_user_id=user_id,
+            target_type="user",
+            target_id=user_id,
+            ip_address=ip,
+            correlation_id=corr_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or already-used recovery code",
+        )
     limiter.reset(rate_key)
-    matched.used_at = utcnow()
     new_sess, new_csrf = await rotate_user_session(
         db,
         old_session=ctx.session,
@@ -545,22 +601,23 @@ async def mfa_verify(
         last_used_step=mfa_row.last_used_step,
         valid_window=1,
     )
-    if not ok:
+    if not ok or step is None or not await _consume_totp_step(db, ctx.user.id, step):
+        user_id = ctx.user.id
+        await db.rollback()
         limiter.record_failure(rate_key)
         _record_auth_failure(request, "mfa_totp_invalid")
         await append_audit_event(
             db,
             action="auth.mfa_verify_failed",
-            actor_user_id=ctx.user.id,
+            actor_user_id=user_id,
             target_type="user",
-            target_id=ctx.user.id,
+            target_id=user_id,
             ip_address=ip,
             correlation_id=corr_id,
         )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or replayed TOTP code")
 
     limiter.reset(rate_key)
-    mfa_row.last_used_step = step
     new_sess, new_csrf = await rotate_user_session(
         db,
         old_session=ctx.session,
@@ -616,6 +673,16 @@ async def regenerate_recovery_codes(
     if not verify_password(payload.password, ctx.user.password_hash):
         limiter.record_failure(rate_key)
         _record_auth_failure(request, "mfa_regen_invalid_password")
+        await append_audit_event(
+            db,
+            action="auth.mfa_regen_failed",
+            actor_user_id=ctx.user.id,
+            target_type="user",
+            target_id=ctx.user.id,
+            ip_address=ip,
+            correlation_id=corr_id,
+            metadata={"reason": "invalid_password"},
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid password")
 
     mfa_row = await db.get(UserMFA, ctx.user.id)
@@ -634,13 +701,24 @@ async def regenerate_recovery_codes(
         last_used_step=mfa_row.last_used_step,
         valid_window=1,
     )
-    if not ok:
+    if not ok or step is None or not await _consume_totp_step(db, ctx.user.id, step):
+        user_id = ctx.user.id
+        await db.rollback()
         limiter.record_failure(rate_key)
         _record_auth_failure(request, "mfa_regen_invalid_totp")
+        await append_audit_event(
+            db,
+            action="auth.mfa_regen_failed",
+            actor_user_id=user_id,
+            target_type="user",
+            target_id=user_id,
+            ip_address=ip,
+            correlation_id=corr_id,
+            metadata={"reason": "invalid_totp"},
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or replayed TOTP code")
 
     limiter.reset(rate_key)
-    mfa_row.last_used_step = step
     codes = await _issue_fresh_recovery_codes(db, ctx.user.id)
 
     await append_audit_event(
@@ -654,3 +732,401 @@ async def regenerate_recovery_codes(
         metadata={"recovery_codes_issued": len(codes)},
     )
     return RegenerateRecoveryCodesResponse(recovery_codes=codes)
+
+
+async def _revoke_other_user_sessions(db: AsyncSession, user_id: str, keep_session_id: str) -> None:
+    await db.execute(
+        update(DBSession)
+        .where(
+            DBSession.user_id == user_id,
+            DBSession.id != keep_session_id,
+            DBSession.revoked_at.is_(None),
+        )
+        .values(revoked_at=utcnow())
+    )
+
+
+@router.post("/password/change", response_model=PasswordChangeResponse)
+async def change_password(
+    payload: PasswordChangeRequest,
+    request: Request,
+    response: Response,
+    ctx: AuthContext = Depends(require_session),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    limiter: SlidingWindowRateLimiter = Depends(get_rate_limiter),
+) -> PasswordChangeResponse:
+    ip = get_client_ip(request)
+    corr_id = get_correlation_id(request)
+    rate_key = f"pwchange:user:{ctx.user.id}"
+    _enforce_rate_limit(limiter, rate_key, request, "pwchange_rate_limited")
+
+    if ctx.user.mfa_required:
+        if not ctx.user.mfa_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "MFA_ENROLLMENT_REQUIRED",
+                    "message": "Mandatory TOTP MFA enrollment is required before accessing studio routes",
+                },
+            )
+        if not ctx.session.mfa_verified:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "MFA_VERIFICATION_REQUIRED",
+                    "message": "Complete MFA verification for this session first",
+                },
+            )
+
+    if not verify_password(payload.current_password, ctx.user.password_hash):
+        limiter.record_failure(rate_key)
+        _record_auth_failure(request, "pwchange_invalid_password")
+        await append_audit_event(
+            db,
+            action="auth.password_change_failed",
+            actor_user_id=ctx.user.id,
+            target_type="user",
+            target_id=ctx.user.id,
+            ip_address=ip,
+            correlation_id=corr_id,
+            metadata={"reason": "invalid_password"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid current password",
+        )
+
+    forced = bool(ctx.user.must_change_password)
+    if not forced:
+        if not payload.totp_code:
+            limiter.record_failure(rate_key)
+            _record_auth_failure(request, "pwchange_missing_totp")
+            await append_audit_event(
+                db,
+                action="auth.password_change_failed",
+                actor_user_id=ctx.user.id,
+                target_type="user",
+                target_id=ctx.user.id,
+                ip_address=ip,
+                correlation_id=corr_id,
+                metadata={"reason": "missing_totp"},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="TOTP code is required to change your password",
+            )
+        mfa_row = await db.get(UserMFA, ctx.user.id)
+        if mfa_row is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="MFA is not configured",
+            )
+        secret = decrypt_totp_secret(
+            mfa_row.totp_secret_enc,
+            settings.session_secret,
+            mfa_encryption_key=settings.mfa_encryption_key,
+            mfa_encryption_key_previous=settings.mfa_encryption_key_previous,
+        )
+        ok, step = verify_totp_code(
+            secret,
+            payload.totp_code,
+            last_used_step=mfa_row.last_used_step,
+            valid_window=1,
+        )
+        if not ok or step is None or not await _consume_totp_step(db, ctx.user.id, step):
+            user_id = ctx.user.id
+            await db.rollback()
+            limiter.record_failure(rate_key)
+            _record_auth_failure(request, "pwchange_invalid_totp")
+            await append_audit_event(
+                db,
+                action="auth.password_change_failed",
+                actor_user_id=user_id,
+                target_type="user",
+                target_id=user_id,
+                ip_address=ip,
+                correlation_id=corr_id,
+                metadata={"reason": "invalid_totp"},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or replayed TOTP code",
+            )
+
+    try:
+        validate_password_policy(payload.new_password)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    if verify_password(payload.new_password, ctx.user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="New password must differ from current password",
+        )
+
+    ctx.user.password_hash = hash_password(payload.new_password)
+    ctx.user.must_change_password = False
+    await db.execute(
+        update(UserMFA)
+        .where(UserMFA.user_id == ctx.user.id)
+        .values(pending_totp_secret_enc=None, pending_created_at=None)
+    )
+    limiter.reset(rate_key)
+
+    await _revoke_other_user_sessions(db, ctx.user.id, ctx.session.id)
+    new_sess, new_csrf = await rotate_user_session(
+        db,
+        old_session=ctx.session,
+        user=ctx.user,
+        settings=settings,
+        request=request,
+        response=response,
+        mfa_verified=ctx.session.mfa_verified,
+    )
+
+    await append_audit_event(
+        db,
+        action="auth.password_changed",
+        actor_user_id=ctx.user.id,
+        target_type="session",
+        target_id=new_sess.id,
+        ip_address=ip,
+        correlation_id=corr_id,
+        metadata={"forced": forced},
+    )
+    return PasswordChangeResponse(password_changed=True, csrf_token=new_csrf)
+
+
+@router.post("/mfa/rotate/start", response_model=MFASetupResponse)
+async def mfa_rotate_start(
+    payload: MFARotateStartRequest,
+    request: Request,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    limiter: SlidingWindowRateLimiter = Depends(get_rate_limiter),
+) -> MFASetupResponse:
+    ip = get_client_ip(request)
+    corr_id = get_correlation_id(request)
+    rate_key = f"mfa:rotate:{ctx.user.id}"
+    _enforce_rate_limit(limiter, rate_key, request, "mfa_rotate_rate_limited")
+
+    if not verify_password(payload.password, ctx.user.password_hash):
+        limiter.record_failure(rate_key)
+        _record_auth_failure(request, "mfa_rotate_invalid_password")
+        await append_audit_event(
+            db,
+            action="auth.mfa_rotate_start_failed",
+            actor_user_id=ctx.user.id,
+            target_type="user",
+            target_id=ctx.user.id,
+            ip_address=ip,
+            correlation_id=corr_id,
+            metadata={"reason": "invalid_password"},
+        )
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid password")
+
+    mfa_row = await db.get(UserMFA, ctx.user.id)
+    if mfa_row is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="MFA is not configured")
+
+    active_secret = decrypt_totp_secret(
+        mfa_row.totp_secret_enc,
+        settings.session_secret,
+        mfa_encryption_key=settings.mfa_encryption_key,
+        mfa_encryption_key_previous=settings.mfa_encryption_key_previous,
+    )
+    ok, step = verify_totp_code(
+        active_secret,
+        payload.totp_code,
+        last_used_step=mfa_row.last_used_step,
+        valid_window=1,
+    )
+    new_secret = generate_totp_secret()
+    pending_enc = encrypt_totp_secret(
+        new_secret,
+        settings.session_secret,
+        mfa_encryption_key=settings.mfa_encryption_key,
+        mfa_encryption_key_previous=settings.mfa_encryption_key_previous,
+    )
+    now = utcnow()
+    if ok and step is not None:
+        upd = await db.execute(
+            update(UserMFA)
+            .where(
+                UserMFA.user_id == ctx.user.id,
+                or_(UserMFA.last_used_step.is_(None), UserMFA.last_used_step < step),
+            )
+            .values(
+                last_used_step=step,
+                pending_totp_secret_enc=pending_enc,
+                pending_created_at=now,
+                updated_at=now,
+            )
+        )
+        consumed = upd.rowcount == 1
+    else:
+        consumed = False
+
+    if not consumed:
+        user_id = ctx.user.id
+        await db.rollback()
+        limiter.record_failure(rate_key)
+        _record_auth_failure(request, "mfa_rotate_invalid_totp")
+        await append_audit_event(
+            db,
+            action="auth.mfa_rotate_start_failed",
+            actor_user_id=user_id,
+            target_type="user",
+            target_id=user_id,
+            ip_address=ip,
+            correlation_id=corr_id,
+            metadata={"reason": "invalid_totp"},
+        )
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or replayed TOTP code")
+
+    limiter.reset(rate_key)
+
+    await append_audit_event(
+        db,
+        action="auth.mfa_rotate_started",
+        actor_user_id=ctx.user.id,
+        target_type="user",
+        target_id=ctx.user.id,
+        ip_address=ip,
+        correlation_id=corr_id,
+    )
+
+    return MFASetupResponse(
+        otpauth_uri=build_totp_uri(new_secret, ctx.user.email, settings.mfa_issuer),
+        secret_manual=new_secret,
+        issuer=settings.mfa_issuer,
+        account_name=ctx.user.email,
+    )
+
+
+@router.post("/mfa/rotate/confirm", response_model=MFAVerifyResponse)
+async def mfa_rotate_confirm(
+    payload: MFARotateConfirmRequest,
+    request: Request,
+    response: Response,
+    ctx: AuthContext = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    limiter: SlidingWindowRateLimiter = Depends(get_rate_limiter),
+) -> MFAVerifyResponse:
+    ip = get_client_ip(request)
+    corr_id = get_correlation_id(request)
+    rate_key = f"mfa:rotate:{ctx.user.id}"
+    _enforce_rate_limit(limiter, rate_key, request, "mfa_rotate_rate_limited")
+
+    mfa_row = await db.get(UserMFA, ctx.user.id)
+    if (
+        mfa_row is None
+        or not mfa_row.pending_totp_secret_enc
+        or mfa_row.pending_created_at is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No pending MFA rotation; call /api/auth/mfa/rotate/start first",
+        )
+
+    now = utcnow()
+    elapsed = (now - _as_utc(mfa_row.pending_created_at)).total_seconds()
+    if elapsed > _MFA_ROTATE_TTL_SECONDS:
+        mfa_row.pending_totp_secret_enc = None
+        mfa_row.pending_created_at = None
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Pending MFA rotation expired; start again",
+        )
+
+    expected_pending = mfa_row.pending_totp_secret_enc
+    pending_secret = decrypt_totp_secret(
+        expected_pending,
+        settings.session_secret,
+        mfa_encryption_key=settings.mfa_encryption_key,
+        mfa_encryption_key_previous=settings.mfa_encryption_key_previous,
+    )
+    ok, step = verify_totp_code(
+        pending_secret,
+        payload.new_totp_code,
+        last_used_step=None,
+        valid_window=1,
+    )
+    if not ok or step is None:
+        limiter.record_failure(rate_key)
+        _record_auth_failure(request, "mfa_rotate_confirm_invalid")
+        await append_audit_event(
+            db,
+            action="auth.mfa_rotate_confirm_failed",
+            actor_user_id=ctx.user.id,
+            target_type="user",
+            target_id=ctx.user.id,
+            ip_address=ip,
+            correlation_id=corr_id,
+            metadata={"reason": "invalid_new_totp"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid verification code for new authenticator",
+        )
+
+    promote = await db.execute(
+        update(UserMFA)
+        .where(
+            UserMFA.user_id == ctx.user.id,
+            UserMFA.pending_totp_secret_enc == expected_pending,
+        )
+        .values(
+            totp_secret_enc=expected_pending,
+            pending_totp_secret_enc=None,
+            pending_created_at=None,
+            verified_at=now,
+            last_used_step=step,
+            updated_at=now,
+        )
+    )
+    if promote.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Pending MFA rotation was already consumed or superseded",
+        )
+    ctx.user.mfa_enrolled_at = now
+
+    codes = await _issue_fresh_recovery_codes(db, ctx.user.id)
+    await _revoke_other_user_sessions(db, ctx.user.id, ctx.session.id)
+    new_sess, new_csrf = await rotate_user_session(
+        db,
+        old_session=ctx.session,
+        user=ctx.user,
+        settings=settings,
+        request=request,
+        response=response,
+        mfa_verified=True,
+    )
+    limiter.reset(rate_key)
+
+    await append_audit_event(
+        db,
+        action="auth.mfa_rotated",
+        actor_user_id=ctx.user.id,
+        target_type="session",
+        target_id=new_sess.id,
+        ip_address=ip,
+        correlation_id=corr_id,
+        metadata={"recovery_codes_issued": len(codes)},
+    )
+    return MFAVerifyResponse(
+        mfa_verified=True,
+        mfa_enrolled=True,
+        csrf_token=new_csrf,
+        recovery_codes=codes,
+        remaining_recovery_codes=len(codes),
+    )

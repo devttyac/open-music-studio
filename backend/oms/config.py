@@ -57,6 +57,7 @@ class Settings(BaseSettings):
     cookie_secure: bool = Field(default=True)
     cookie_samesite: str = Field(default="lax")
     rate_limit_max_attempts: int = Field(default=5, ge=1, le=100)
+    account_lockout_max_attempts: int = Field(default=25, ge=1, le=500)
     rate_limit_window_seconds: int = Field(default=900, ge=10, le=86400)
     trusted_proxies: str = Field(default="127.0.0.1,::1,172.16.0.0/12")
 

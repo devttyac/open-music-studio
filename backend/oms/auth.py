@@ -33,6 +33,7 @@ from oms.security import (
     SlidingWindowRateLimiter,
     generate_opaque_token,
     hash_token,
+    sanitize_untrusted_text,
     verify_hashed_token,
     verify_worker_bearer,
 )
@@ -326,6 +327,14 @@ async def require_user(ctx: AuthContext = Depends(require_session)) -> AuthConte
                     "message": "Complete MFA verification for this session first",
                 },
             )
+    if ctx.user.must_change_password:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "PASSWORD_CHANGE_REQUIRED",
+                "message": "You must change your temporary password before accessing studio routes",
+            },
+        )
     return ctx
 
 
@@ -399,14 +408,15 @@ async def require_worker(
     metrics = getattr(request.app.state, "metrics", None)
     if metrics is not None:
         metrics.record_worker_auth_failure()
+    safe_path = sanitize_untrusted_text(str(request.url.path), 128, single_line=True)
     await append_audit_event(
         db,
         action="worker.auth_failed",
         target_type="worker_api",
-        target_id=str(request.url.path),
+        target_id=safe_path,
         ip_address=get_client_ip(request),
         correlation_id=get_correlation_id(request),
-        metadata={"path": str(request.url.path)},
+        metadata={"path": safe_path},
     )
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
